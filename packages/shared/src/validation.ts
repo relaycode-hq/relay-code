@@ -7,8 +7,12 @@ import {
   type AgentProfile,
   type AgentStatus,
 } from "./agent";
-import { APPROVAL_STATUSES, type ApprovalRequest } from "./approval";
-import type { Checkpoint } from "./checkpoint";
+import {
+  APPROVAL_RESOLUTION_KINDS,
+  APPROVAL_STATUSES,
+  type ApprovalRequest,
+} from "./approval";
+import { CHECKPOINT_KINDS, type Checkpoint } from "./checkpoint";
 import { DIFF_KINDS, type Diff } from "./diff";
 import type { RelayEvent, RelayEventPayloads, RelayEventType } from "./events";
 import type { JsonObject, JsonValue } from "./json";
@@ -18,6 +22,7 @@ import { SESSION_STATUSES, type Session } from "./session";
 import { THREAD_STATUSES, type Thread } from "./thread";
 import { TOOL_CALL_STATUSES, type ToolCall } from "./tool-call";
 import type { Workspace } from "./workspace";
+import { WORKTREE_MODES, type ThreadWorktree } from "./worktree";
 
 export class ValidationError extends Error {
   readonly issues: string[];
@@ -271,6 +276,18 @@ export function parseApprovalRequest(
     description: expectString(o.description, `${path}.description`),
     details: expectJsonObject(o.details, `${path}.details`),
     status: expectEnum(o.status, APPROVAL_STATUSES, `${path}.status`),
+    resolutionKind:
+      o.resolutionKind === null
+        ? null
+        : expectEnum(
+            o.resolutionKind,
+            APPROVAL_RESOLUTION_KINDS,
+            `${path}.resolutionKind`,
+          ),
+    resolutionPattern: expectNullableString(
+      o.resolutionPattern,
+      `${path}.resolutionPattern`,
+    ),
     createdAt: expectTimestamp(o.createdAt, `${path}.createdAt`),
     resolvedAt: expectNullableTimestamp(o.resolvedAt, `${path}.resolvedAt`),
     resolutionNote: expectNullableString(
@@ -303,8 +320,29 @@ export function parseCheckpoint(value: unknown, path = "checkpoint"): Checkpoint
     threadId: expectNonEmptyString(o.threadId, `${path}.threadId`),
     workspaceId: expectNonEmptyString(o.workspaceId, `${path}.workspaceId`),
     label: expectNonEmptyString(o.label, `${path}.label`),
+    kind: expectEnum(o.kind, CHECKPOINT_KINDS, `${path}.kind`),
     worktreePath: expectNullableString(o.worktreePath, `${path}.worktreePath`),
+    branch: expectNullableString(o.branch, `${path}.branch`),
     gitCommit: expectNullableString(o.gitCommit, `${path}.gitCommit`),
+    snapshotPath: expectNullableString(o.snapshotPath, `${path}.snapshotPath`),
+    messageIndex: expectNonNegativeInteger(o.messageIndex, `${path}.messageIndex`),
+    createdAt: expectTimestamp(o.createdAt, `${path}.createdAt`),
+  };
+}
+
+export function parseThreadWorktree(
+  value: unknown,
+  path = "worktree",
+): ThreadWorktree {
+  const o = expectRecord(value, path);
+  return {
+    threadId: expectNonEmptyString(o.threadId, `${path}.threadId`),
+    workspaceId: expectNonEmptyString(o.workspaceId, `${path}.workspaceId`),
+    path: expectNonEmptyString(o.path, `${path}.path`),
+    branch: expectNullableString(o.branch, `${path}.branch`),
+    baseRef: expectNullableString(o.baseRef, `${path}.baseRef`),
+    baseCommit: expectNullableString(o.baseCommit, `${path}.baseCommit`),
+    mode: expectEnum(o.mode, WORKTREE_MODES, `${path}.mode`),
     createdAt: expectTimestamp(o.createdAt, `${path}.createdAt`),
   };
 }

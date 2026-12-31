@@ -293,6 +293,8 @@ export class StreamNormalizer {
           ? (toJsonSafe(raw.details) as Record<string, JsonValue>)
           : {},
       status: "pending",
+      resolutionKind: null,
+      resolutionPattern: null,
       createdAt: now,
       resolvedAt: null,
       resolutionNote: null,

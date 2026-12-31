@@ -59,6 +59,8 @@ CREATE TABLE IF NOT EXISTS approvals (
   description TEXT NOT NULL,
   details_json TEXT NOT NULL,
   status TEXT NOT NULL,
+  resolution_kind TEXT,
+  resolution_pattern TEXT,
   created_at TEXT NOT NULL,
   resolved_at TEXT,
   resolution_note TEXT
@@ -84,12 +86,48 @@ CREATE TABLE IF NOT EXISTS checkpoints (
   thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
   workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
   label TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'git',
   worktree_path TEXT,
+  branch TEXT,
   git_commit TEXT,
+  snapshot_path TEXT,
+  message_index INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_checkpoints_thread ON checkpoints(thread_id, created_at);
+
+CREATE TABLE IF NOT EXISTS thread_worktrees (
+  thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  path TEXT NOT NULL,
+  branch TEXT,
+  base_ref TEXT,
+  base_commit TEXT,
+  mode TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_thread_worktrees_workspace ON thread_worktrees(workspace_id);
 `;
+
+function ensureColumn(
+  db: Database,
+  table: string,
+  column: string,
+  definition: string,
+): void {
+  const columns = db.query(`PRAGMA table_info(${table})`).all() as { name: string }[];
+  if (columns.some((col) => col.name === column)) return;
+  db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+}
+
+function migrate(db: Database): void {
+  ensureColumn(db, "approvals", "resolution_kind", "TEXT");
+  ensureColumn(db, "approvals", "resolution_pattern", "TEXT");
+  ensureColumn(db, "checkpoints", "kind", "TEXT NOT NULL DEFAULT 'git'");
+  ensureColumn(db, "checkpoints", "branch", "TEXT");
+  ensureColumn(db, "checkpoints", "snapshot_path", "TEXT");
+  ensureColumn(db, "checkpoints", "message_index", "INTEGER NOT NULL DEFAULT 0");
+}
 
 export function openDatabase(path: string): Database {
   if (path !== ":memory:") {
@@ -101,5 +139,6 @@ export function openDatabase(path: string): Database {
   db.exec("PRAGMA busy_timeout = 5000;");
   db.exec("PRAGMA foreign_keys = ON;");
   db.exec(SCHEMA);
+  migrate(db);
   return db;
 }
