@@ -1,0 +1,77 @@
+import { loadConfig } from "./config";
+import { createDaemon } from "./server";
+
+export { loadConfig, DEFAULT_PORT, type DaemonConfig } from "./config";
+export { openDatabase } from "./db";
+export { EventBus, type EventSubscriber } from "./event-bus";
+export { Repository } from "./repository";
+export {
+  AgentRegistry,
+  normalizeHandle,
+  normalizeHandleBody,
+  type RegisterAgentInput,
+  type SyncResult,
+  type UpdateAgentPatch,
+} from "./registry";
+export {
+  KNOWN_AGENTS,
+  discoverAgents,
+  findExecutable,
+  readAgentConfig,
+  type AgentConfigEntry,
+  type DiscoveredAgent,
+  type DiscoveryResult,
+} from "./discovery";
+export {
+  MENTION_PATTERN,
+  MentionResolutionError,
+  dispatchPrompt,
+  parseMentions,
+  resolveMentions,
+  type DispatchResult,
+  type DispatchedTask,
+  type ParsedMention,
+  type ParsedPrompt,
+  type ResolvedMention,
+} from "./mentions";
+export { AgentRunner, type RunAgentInput } from "./agent-runner";
+export { HttpError, badRequest, conflict, notFound } from "./errors";
+export { createDaemon, type Daemon, type DaemonContext } from "./server";
+export { StreamNormalizer, type EmitEvent } from "./adapters/normalizer";
+export {
+  StructuredStreamAdapter,
+  structuredStreamArgs,
+} from "./adapters/structured-stream-adapter";
+export {
+  PtyFallbackAdapter,
+  buildPtyLaunch,
+} from "./adapters/pty-fallback-adapter";
+export {
+  createAdapter,
+  defaultAdapterMode,
+  STRUCTURED_ADAPTER_TYPES,
+  PTY_ADAPTER_TYPES,
+  type CreateAdapterOptions,
+} from "./adapters/factory";
+export type {
+  AdapterExit,
+  AdapterMode,
+  AdapterRunRequest,
+  AdapterSession,
+  AgentAdapter,
+} from "./adapters/types";
+
+if (import.meta.main) {
+  const config = loadConfig();
+  const daemon = createDaemon(config);
+  console.log(
+    `Relay daemon listening on ${daemon.url} (ws: ${daemon.wsUrl})`,
+  );
+  console.log(`Database: ${config.dbPath}`);
+  const shutdown = () => {
+    daemon.stop();
+    process.exit(0);
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+}

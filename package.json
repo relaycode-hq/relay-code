@@ -1,0 +1,17 @@
+{
+  "name": "relay-code",
+  "private": true,
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "dev:server": "bun --filter @relay/server dev",
+    "dev:tui": "bun --filter @relay/tui dev",
+    "dev:desktop": "bun --filter @relay/desktop dev",
+    "typecheck": "bun --filter '*' typecheck"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.0",
+    "@types/bun": "latest"
+  }
+}
