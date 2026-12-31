@@ -15,6 +15,7 @@ export class EventBus {
   readonly sessionId: SessionId;
   private sequence = 0;
   private readonly subscribers = new Set<EventSubscriber>();
+  private readonly listeners = new Set<EventSubscriber>();
   private readonly history: RelayEvent[] = [];
   private readonly historyLimit: number;
 
@@ -52,6 +53,13 @@ export class EventBus {
 
       }
     }
+    for (const listener of this.listeners) {
+      try {
+        listener(stored);
+      } catch {
+
+      }
+    }
     return event;
   }
 
@@ -59,6 +67,13 @@ export class EventBus {
     this.subscribers.add(subscriber);
     return () => {
       this.subscribers.delete(subscriber);
+    };
+  }
+
+  listen(listener: EventSubscriber): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
     };
   }
 

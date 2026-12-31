@@ -7,5 +7,10 @@ export type DiffId = string;
 export type CheckpointId = string;
 export type SessionId = string;
 export type EventId = string;
+export type PipelineId = string;
+export type PipelineRunId = string;
+export type HandoffId = string;
+export type OrchestratorMessageId = string;
+export type ArtifactId = string;
 
 export type Timestamp = string;
