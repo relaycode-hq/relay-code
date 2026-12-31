@@ -5,15 +5,18 @@ import {
   parseCheckpoint,
   parseMessage,
   parseThread,
+  parseThreadWorktree,
   parseToolCall,
   parseWorkspace,
   type AgentHandle,
   type AgentProfile,
   type ApprovalId,
   type ApprovalRequest,
+  type ApprovalResolutionKind,
   type ApprovalStatus,
   type Checkpoint,
   type CheckpointId,
+  type CheckpointKind,
   type InteractionMode,
   type JsonValue,
   type Message,
@@ -28,6 +31,8 @@ import {
   type ToolCallStatus,
   type Workspace,
   type WorkspaceId,
+  type ThreadWorktree,
+  type WorktreeMode,
 } from "@relay/shared";
 import { newId, nowIso } from "./ids";
 
@@ -83,6 +88,8 @@ interface ApprovalRow {
   description: string;
   details_json: string;
   status: string;
+  resolution_kind: string | null;
+  resolution_pattern: string | null;
   created_at: string;
   resolved_at: string | null;
   resolution_note: string | null;
@@ -106,8 +113,23 @@ interface CheckpointRow {
   thread_id: string;
   workspace_id: string;
   label: string;
+  kind: string;
   worktree_path: string | null;
+  branch: string | null;
   git_commit: string | null;
+  snapshot_path: string | null;
+  message_index: number;
+  created_at: string;
+}
+
+interface ThreadWorktreeRow {
+  thread_id: string;
+  workspace_id: string;
+  path: string;
+  branch: string | null;
+  base_ref: string | null;
+  base_commit: string | null;
+  mode: string;
   created_at: string;
 }
 
@@ -185,6 +207,8 @@ export interface CreateApprovalInput {
   details?: Record<string, JsonValue>;
   status?: ApprovalStatus;
   resolutionNote?: string | null;
+  resolutionKind?: ApprovalResolutionKind | null;
+  resolutionPattern?: string | null;
 }
 
 export interface ApprovalFilter {
@@ -197,8 +221,22 @@ export interface CreateCheckpointInput {
   threadId: ThreadId;
   workspaceId: WorkspaceId;
   label: string;
+  kind?: CheckpointKind;
   worktreePath?: string | null;
+  branch?: string | null;
   gitCommit?: string | null;
+  snapshotPath?: string | null;
+  messageIndex?: number;
+}
+
+export interface CreateThreadWorktreeInput {
+  threadId: ThreadId;
+  workspaceId: WorkspaceId;
+  path: string;
+  branch?: string | null;
+  baseRef?: string | null;
+  baseCommit?: string | null;
+  mode: WorktreeMode;
 }
 
 export interface UpdateAgentInput {
@@ -273,6 +311,8 @@ function toApproval(row: ApprovalRow): ApprovalRequest {
     description: row.description,
     details: JSON.parse(row.details_json) as Record<string, JsonValue>,
     status: row.status,
+    resolutionKind: row.resolution_kind,
+    resolutionPattern: row.resolution_pattern,
     createdAt: row.created_at,
     resolvedAt: row.resolved_at,
     resolutionNote: row.resolution_note,
@@ -300,8 +340,25 @@ function toCheckpoint(row: CheckpointRow): Checkpoint {
     threadId: row.thread_id,
     workspaceId: row.workspace_id,
     label: row.label,
+    kind: row.kind,
     worktreePath: row.worktree_path,
+    branch: row.branch,
     gitCommit: row.git_commit,
+    snapshotPath: row.snapshot_path,
+    messageIndex: row.message_index,
+    createdAt: row.created_at,
+  });
+}
+
+function toThreadWorktree(row: ThreadWorktreeRow): ThreadWorktree {
+  return parseThreadWorktree({
+    threadId: row.thread_id,
+    workspaceId: row.workspace_id,
+    path: row.path,
+    branch: row.branch,
+    baseRef: row.base_ref,
+    baseCommit: row.base_commit,
+    mode: row.mode,
     createdAt: row.created_at,
   });
 }
@@ -647,6 +704,8 @@ export class Repository {
       description: input.description ?? "",
       details: input.details ?? {},
       status: input.status ?? "pending",
+      resolutionKind: input.resolutionKind ?? null,
+      resolutionPattern: input.resolutionPattern ?? null,
       createdAt: nowIso(),
       resolvedAt: null,
       resolutionNote: input.resolutionNote ?? null,
@@ -655,8 +714,9 @@ export class Repository {
       .query(
         `INSERT INTO approvals (
            id, thread_id, tool_call_id, title, description, details_json,
-           status, created_at, resolved_at, resolution_note
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           status, resolution_kind, resolution_pattern, created_at,
+           resolved_at, resolution_note
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         approval.id,
@@ -666,6 +726,8 @@ export class Repository {
         approval.description,
         JSON.stringify(approval.details),
         approval.status,
+        approval.resolutionKind,
+        approval.resolutionPattern,
         approval.createdAt,
         approval.resolvedAt,
         approval.resolutionNote,
@@ -678,20 +740,47 @@ export class Repository {
     decision: "approved" | "denied",
     note: string | null = null,
   ): ApprovalRequest | null {
+    return this.resolveApprovalDetailed(id, {
+      decision,
+      note,
+      resolutionKind: decision === "approved" ? "approve_once" : "deny",
+      resolutionPattern: null,
+    });
+  }
+
+  resolveApprovalDetailed(
+    id: ApprovalId,
+    input: {
+      decision: "approved" | "denied";
+      note: string | null;
+      resolutionKind: ApprovalResolutionKind;
+      resolutionPattern: string | null;
+    },
+  ): ApprovalRequest | null {
     const existing = this.getApproval(id);
     if (!existing) return null;
     const resolved = parseApprovalRequest({
       ...existing,
-      status: decision,
+      status: input.decision,
+      resolutionKind: input.resolutionKind,
+      resolutionPattern: input.resolutionPattern,
       resolvedAt: nowIso(),
-      resolutionNote: note,
+      resolutionNote: input.note,
     });
     this.db
       .query(
-        `UPDATE approvals SET status = ?, resolved_at = ?, resolution_note = ?
+        `UPDATE approvals SET status = ?, resolution_kind = ?, resolution_pattern = ?,
+           resolved_at = ?, resolution_note = ?
          WHERE id = ?`,
       )
-      .run(resolved.status, resolved.resolvedAt, resolved.resolutionNote, id);
+      .run(
+        resolved.status,
+        resolved.resolutionKind,
+        resolved.resolutionPattern,
+        resolved.resolvedAt,
+        resolved.resolutionNote,
+        id,
+      );
     return resolved;
   }
 
@@ -724,31 +813,117 @@ export class Repository {
   }
 
   createCheckpoint(input: CreateCheckpointInput): Checkpoint {
+    const kind: CheckpointKind =
+      input.kind ??
+      (input.gitCommit
+        ? "git"
+        : input.snapshotPath
+          ? "files"
+          : "conversation");
     const checkpoint = parseCheckpoint({
       id: input.id ?? newId("ckpt"),
       threadId: input.threadId,
       workspaceId: input.workspaceId,
       label: input.label,
+      kind,
       worktreePath: input.worktreePath ?? null,
+      branch: input.branch ?? null,
       gitCommit: input.gitCommit ?? null,
+      snapshotPath: input.snapshotPath ?? null,
+      messageIndex: input.messageIndex ?? 0,
       createdAt: nowIso(),
     });
     this.db
       .query(
         `INSERT INTO checkpoints (
-           id, thread_id, workspace_id, label, worktree_path, git_commit, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+           id, thread_id, workspace_id, label, kind, worktree_path, branch,
+           git_commit, snapshot_path, message_index, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         checkpoint.id,
         checkpoint.threadId,
         checkpoint.workspaceId,
         checkpoint.label,
+        checkpoint.kind,
         checkpoint.worktreePath,
+        checkpoint.branch,
         checkpoint.gitCommit,
+        checkpoint.snapshotPath,
+        checkpoint.messageIndex,
         checkpoint.createdAt,
       );
     return checkpoint;
+  }
+
+  rewindMessages(threadId: ThreadId, keepCount: number): number {
+    const messages = this.listMessages(threadId);
+    const toRemove = messages.slice(Math.max(0, keepCount));
+    const remove = this.db.transaction(() => {
+      let changes = 0;
+      for (const message of toRemove) {
+        changes += this.db
+          .query("DELETE FROM messages WHERE id = ?")
+          .run(message.id).changes;
+      }
+      return changes;
+    });
+    return remove();
+  }
+
+  createThreadWorktree(input: CreateThreadWorktreeInput): ThreadWorktree {
+    const worktree = parseThreadWorktree({
+      threadId: input.threadId,
+      workspaceId: input.workspaceId,
+      path: input.path,
+      branch: input.branch ?? null,
+      baseRef: input.baseRef ?? null,
+      baseCommit: input.baseCommit ?? null,
+      mode: input.mode,
+      createdAt: nowIso(),
+    });
+    this.db
+      .query(
+        `INSERT INTO thread_worktrees (
+           thread_id, workspace_id, path, branch, base_ref, base_commit, mode, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        worktree.threadId,
+        worktree.workspaceId,
+        worktree.path,
+        worktree.branch,
+        worktree.baseRef,
+        worktree.baseCommit,
+        worktree.mode,
+        worktree.createdAt,
+      );
+    return worktree;
+  }
+
+  getThreadWorktree(threadId: ThreadId): ThreadWorktree | null {
+    const row = this.db
+      .query("SELECT * FROM thread_worktrees WHERE thread_id = ?")
+      .get(threadId) as ThreadWorktreeRow | null;
+    return row ? toThreadWorktree(row) : null;
+  }
+
+  listThreadWorktrees(workspaceId?: WorkspaceId): ThreadWorktree[] {
+    const rows = workspaceId
+      ? (this.db
+          .query("SELECT * FROM thread_worktrees WHERE workspace_id = ? ORDER BY created_at ASC")
+          .all(workspaceId) as ThreadWorktreeRow[])
+      : (this.db
+          .query("SELECT * FROM thread_worktrees ORDER BY created_at ASC")
+          .all() as ThreadWorktreeRow[]);
+    return rows.map(toThreadWorktree);
+  }
+
+  deleteThreadWorktree(threadId: ThreadId): boolean {
+    const result = this.db
+      .query("DELETE FROM thread_worktrees WHERE thread_id = ?")
+      .run(threadId);
+    return result.changes > 0;
   }
 
   listAgents(): AgentProfile[] {

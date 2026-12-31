@@ -35,6 +35,37 @@ export {
   type ResolvedMention,
 } from "./mentions";
 export { AgentRunner, type RunAgentInput } from "./agent-runner";
+export { GitError, runGit } from "./git";
+export {
+  WorktreeManager,
+  createScratchWorkspace,
+  sanitizeBranchSegment,
+  sanitizePathSegment,
+  type FileDiffStat,
+  type MergeBackOptions,
+  type MergeResult,
+  type ProvisionOptions,
+  type RemoveWorktreeOptions,
+  type RevertOptions,
+  type ScopedDiff,
+} from "./worktree-manager";
+export {
+  CheckpointService,
+  type CreateCheckpointOptions,
+  type RewindOptions,
+  type RewindResult,
+} from "./checkpoint-service";
+export {
+  Gatekeeper,
+  GATE_TOOL_KINDS,
+  isRiskyCommand,
+  isRoutineCommand,
+  type GateResult,
+  type GateToolKind,
+  type ResolveApprovalInput,
+  type ResolveDecision,
+  type ToolExecutionRequest,
+} from "./gatekeeper";
 export { HttpError, badRequest, conflict, notFound } from "./errors";
 export { createDaemon, type Daemon, type DaemonContext } from "./server";
 export { StreamNormalizer, type EmitEvent } from "./adapters/normalizer";

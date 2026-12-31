@@ -9,6 +9,7 @@ export * from "./tool-call";
 export * from "./approval";
 export * from "./diff";
 export * from "./checkpoint";
+export * from "./worktree";
 export * from "./session";
 export * from "./events";
 export * from "./validation";

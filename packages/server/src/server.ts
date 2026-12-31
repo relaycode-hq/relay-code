@@ -7,6 +7,7 @@ import {
   type ApprovalStatus,
   type InteractionMode,
   type JsonObject,
+  type JsonValue,
   type PermissionMode,
   type RelayEvent,
   type ThreadId,
@@ -14,18 +15,29 @@ import {
   type WorkspaceId,
 } from "@relay/shared";
 import { AgentRunner } from "./agent-runner";
+import { CheckpointService } from "./checkpoint-service";
 import type { DaemonConfig } from "./config";
 import { openDatabase } from "./db";
 import {
   badRequest,
-  conflict,
   HttpError,
   notFound,
 } from "./errors";
 import { EventBus } from "./event-bus";
+import {
+  GATE_TOOL_KINDS,
+  Gatekeeper,
+  type GateToolKind,
+  type ResolveDecision,
+} from "./gatekeeper";
+import { GitError } from "./git";
 import { dispatchPrompt, MentionResolutionError } from "./mentions";
 import { AgentRegistry, normalizeHandle, type UpdateAgentPatch } from "./registry";
 import { Repository } from "./repository";
+import {
+  WorktreeManager,
+  createScratchWorkspace,
+} from "./worktree-manager";
 
 const DAEMON_VERSION = "0.1.0";
 
@@ -40,6 +52,9 @@ export interface DaemonContext {
   bus: EventBus;
   registry: AgentRegistry;
   runner: AgentRunner;
+  worktrees: WorktreeManager;
+  checkpoints: CheckpointService;
+  gatekeeper: Gatekeeper;
   startedAt: number;
 }
 
@@ -50,6 +65,9 @@ export interface Daemon {
   bus: EventBus;
   registry: AgentRegistry;
   runner: AgentRunner;
+  worktrees: WorktreeManager;
+  checkpoints: CheckpointService;
+  gatekeeper: Gatekeeper;
 
   readonly url: string;
 
@@ -115,6 +133,18 @@ function optionalNullableString(
   return value;
 }
 
+function optionalBoolean(
+  body: Record<string, unknown>,
+  key: string,
+): boolean | undefined {
+  const value = body[key];
+  if (value === undefined) return undefined;
+  if (typeof value !== "boolean") {
+    throw badRequest(`"${key}" must be a boolean`);
+  }
+  return value;
+}
+
 function optionalStringArray(
   body: Record<string, unknown>,
   key: string,
@@ -151,6 +181,21 @@ function apiErrorResponse(error: unknown): Response {
   }
   if (error instanceof MentionResolutionError) {
     return json({ error: error.message, unknown: error.unknown }, 400);
+  }
+  if (error instanceof GitError) {
+    const status =
+      error.code === "merge_conflict" ||
+      error.code === "dirty_working_tree" ||
+      error.code === "branch_exists" ||
+      error.code === "worktree_exists" ||
+      error.code === "detached_head" ||
+      error.code === "wrong_branch"
+        ? 409
+        : 400;
+    return json(
+      { error: error.message, code: error.code, details: error.details },
+      status,
+    );
   }
   console.error("[relay-daemon] Unhandled request error:", error);
   return json({ error: "Internal server error" }, 500);
@@ -229,10 +274,12 @@ async function handleRequest(
         }
         if (method === "POST") {
           const body = await readJsonBody(req);
-          const workspace = ctx.repo.createWorkspace({
-            name: requiredString(body, "name"),
-            rootPath: requiredString(body, "rootPath"),
-          });
+          const name = requiredString(body, "name");
+          const rootPath = optionalString(body, "rootPath");
+          const workspace =
+            rootPath === undefined || rootPath.trim().length === 0
+              ? createScratchWorkspace(ctx.repo, ctx.config.relayHome, name)
+              : ctx.repo.createWorkspace({ name, rootPath });
           return json(workspace, 201);
         }
         break;
@@ -378,7 +425,119 @@ async function handleRequest(
       if (sub === "prompt" && method === "POST") {
         const body = await readJsonBody(req);
         const prompt = requiredString(body, "prompt");
-        return json(dispatchPrompt(ctx.repo, ctx.bus, threadId, prompt));
+        const checkpoint =
+          body.checkpoint === false
+            ? null
+            : ctx.checkpoints.createTurnCheckpoint(threadId, {
+                label: "Before prompt",
+              });
+        const dispatched = dispatchPrompt(ctx.repo, ctx.bus, threadId, prompt);
+        return json({ ...dispatched, checkpoint });
+      }
+      if (sub === "worktree") {
+        if (method === "GET") {
+          const worktree = ctx.worktrees.get(threadId);
+          if (!worktree) throw notFound(`Thread ${threadId} has no worktree`);
+          return json(worktree);
+        }
+        if (method === "POST") {
+          const body = await readJsonBody(req);
+          const worktree = ctx.worktrees.provision(threadId, {
+            baseRef: optionalString(body, "baseRef"),
+            branch: optionalString(body, "branch"),
+          });
+          return json(worktree, 201);
+        }
+        if (method === "DELETE") {
+          const forceRaw = url.searchParams.get("force");
+          const deleteBranchRaw = url.searchParams.get("deleteBranch");
+          ctx.worktrees.remove(threadId, {
+            force: forceRaw === "true" || forceRaw === "1",
+            deleteBranch: deleteBranchRaw === "true" || deleteBranchRaw === "1",
+          });
+          return new Response(null, { status: 204 });
+        }
+      }
+      if (sub === "diff" && method === "GET") {
+        const scopeRaw = url.searchParams.get("scope") ?? "all";
+        if (scopeRaw !== "all" && scopeRaw !== "staged" && scopeRaw !== "unstaged") {
+          throw badRequest('"scope" must be all, staged, or unstaged');
+        }
+        const scoped = ctx.worktrees.diff(threadId, scopeRaw);
+        const diffs = ctx.worktrees.buildSharedDiffs(threadId, scopeRaw);
+        const publish = url.searchParams.get("publish");
+        if (publish === "1" || publish === "true") {
+          for (const diff of diffs) ctx.bus.publish("diff.updated", { diff });
+        }
+        return json({ ...scoped, diffs });
+      }
+      if (sub === "stage" && method === "POST") {
+        const body = await readJsonBody(req);
+        return json(ctx.worktrees.stage(threadId, optionalStringArray(body, "paths")));
+      }
+      if (sub === "revert" && method === "POST") {
+        const body = await readJsonBody(req);
+        return json(
+          ctx.worktrees.revert(threadId, {
+            paths: optionalStringArray(body, "paths"),
+            includeUntracked: optionalBoolean(body, "includeUntracked"),
+          }),
+        );
+      }
+      if (sub === "merge" && method === "POST") {
+        const body = await readJsonBody(req);
+        return json(
+          ctx.worktrees.mergeBack(threadId, {
+            message: optionalString(body, "message"),
+            targetBranch: optionalString(body, "targetBranch"),
+            cleanup: optionalBoolean(body, "cleanup"),
+          }),
+        );
+      }
+      if (sub === "checkpoints" && method === "GET") {
+        if (!ctx.repo.getThread(threadId)) {
+          throw notFound(`Thread ${threadId} not found`);
+        }
+        return json({ checkpoints: ctx.repo.listCheckpoints({ threadId }) });
+      }
+      if (sub === "checkpoints" && method === "POST") {
+        const body = await readJsonBody(req);
+        const checkpoint = ctx.checkpoints.createTurnCheckpoint(threadId, {
+          label: optionalString(body, "label"),
+        });
+        return json(checkpoint, 201);
+      }
+      if (sub === "rewind" && method === "POST") {
+        const body = await readJsonBody(req);
+        const result = ctx.checkpoints.rewind(
+          threadId,
+          requiredString(body, "checkpointId"),
+          {
+            files: optionalBoolean(body, "files"),
+            conversation: optionalBoolean(body, "conversation"),
+          },
+        );
+        return json(result);
+      }
+      if (sub === "authorize" && method === "POST") {
+        const body = await readJsonBody(req);
+        const kind = requiredString(body, "kind");
+        if (!(GATE_TOOL_KINDS as readonly string[]).includes(kind)) {
+          throw badRequest(
+            `"kind" must be one of: ${GATE_TOOL_KINDS.join(", ")}`,
+          );
+        }
+        const result = await ctx.gatekeeper.authorize({
+          threadId,
+          kind: kind as GateToolKind,
+          toolName: optionalString(body, "toolName"),
+          toolCallId: optionalNullableString(body, "toolCallId") ?? undefined,
+          path: optionalNullableString(body, "path") ?? null,
+          command: optionalNullableString(body, "command") ?? null,
+          summary: optionalString(body, "summary"),
+          input: body.input as JsonValue | undefined,
+        });
+        return json(result);
       }
       break;
     }
@@ -538,18 +697,23 @@ async function handleResolveApproval(
 ): Promise<Response> {
   const body = await readJsonBody(req);
   const decision = requiredString(body, "decision");
-  if (decision !== "approved" && decision !== "denied") {
-    throw badRequest('"decision" must be "approved" or "denied"');
+  const allowed = [
+    "approved",
+    "denied",
+    "approve_once",
+    "deny",
+    "always_allow",
+  ];
+  if (!allowed.includes(decision)) {
+    throw badRequest(
+      '"decision" must be one of: approved, denied, approve_once, deny, always_allow',
+    );
   }
-  const existing = ctx.repo.getApproval(approvalId);
-  if (!existing) throw notFound(`Approval ${approvalId} not found`);
-  if (existing.status !== "pending") {
-    throw conflict(`Approval ${approvalId} is already ${existing.status}`);
-  }
-  const note = optionalNullableString(body, "note") ?? null;
-  const approval = ctx.repo.resolveApproval(approvalId, decision, note);
-  if (!approval) throw notFound(`Approval ${approvalId} not found`);
-  ctx.bus.publish("approval.resolved", { approval });
+  const approval = ctx.gatekeeper.resolveApproval(approvalId, {
+    decision: decision as ResolveDecision,
+    note: optionalNullableString(body, "note") ?? null,
+    pattern: optionalNullableString(body, "pattern") ?? null,
+  });
   return json(approval);
 }
 
@@ -561,12 +725,22 @@ export function createDaemon(config: DaemonConfig): Daemon {
     configPath: config.agentsConfigPath,
   });
   const runner = new AgentRunner(repo, bus);
+  const worktrees = new WorktreeManager(repo, bus, {
+    relayHome: config.relayHome,
+  });
+  const checkpoints = new CheckpointService(repo, {
+    relayHome: config.relayHome,
+  });
+  const gatekeeper = new Gatekeeper(repo, bus);
   const ctx: DaemonContext = {
     config,
     repo,
     bus,
     registry,
     runner,
+    worktrees,
+    checkpoints,
+    gatekeeper,
     startedAt: Date.now(),
   };
 
@@ -678,6 +852,9 @@ export function createDaemon(config: DaemonConfig): Daemon {
     bus,
     registry,
     runner,
+    worktrees,
+    checkpoints,
+    gatekeeper,
     get url() {
       return `http://${config.host}:${server.port}`;
     },
