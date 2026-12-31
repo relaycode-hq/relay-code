@@ -34,7 +34,56 @@ export {
   type ParsedPrompt,
   type ResolvedMention,
 } from "./mentions";
-export { AgentRunner, type RunAgentInput } from "./agent-runner";
+export {
+  AgentRunner,
+  type AgentRunnerOptions,
+  type RunAgentInput,
+} from "./agent-runner";
+export {
+  OrchestratorService,
+  buildDelegationPrompt,
+  effectivePermissionMode,
+  stricterPermissionMode,
+  type DelegateInput,
+  type DelegationResult,
+  type HandoffInput,
+  type HandoffResult,
+  type OrchestratorOptions,
+  type SendMessageInput,
+  type SendMessageResult,
+  type ThreadDiffFile,
+  type ThreadDiffResult,
+} from "./orchestrator";
+export {
+  TaskScheduler,
+  type DelegateTaskInput,
+  type ScheduledTaskSnapshot,
+  type ScheduledTaskStatus,
+  type SchedulerDelegateResult,
+  type SchedulerOptions,
+  type SchedulerStats,
+  type SubmitTaskInput,
+  type TaskExecutionResult,
+} from "./scheduler";
+export {
+  PipelineService,
+  evaluateHandoffCondition,
+  type AdvanceRunInput,
+  type CompleteStageInput,
+  type PipelineArtifactInput,
+  type PipelineInput,
+  type PipelineStageInput,
+  type StartRunInput,
+} from "./pipeline-service";
+export {
+  MCP_PROTOCOL_VERSION,
+  MCP_SERVER_NAME,
+  MCP_SERVER_VERSION,
+  ORCHESTRATOR_MCP_TOOLS,
+  OrchestratorMcpServer,
+  type McpDependencies,
+  type McpToolDefinition,
+} from "./mcp";
 export { GitError, runGit } from "./git";
 export {
   WorktreeManager,

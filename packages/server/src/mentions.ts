@@ -7,6 +7,7 @@ import type {
 import { badRequest, notFound } from "./errors";
 import type { EventBus } from "./event-bus";
 import type { Repository } from "./repository";
+import type { TaskScheduler } from "./scheduler";
 
 export const MENTION_PATTERN = /(?<![\w@])@([a-z][a-z0-9_-]{0,31})/g;
 
@@ -104,11 +105,32 @@ export interface DispatchedTask {
   childThreadId: ThreadId | null;
   instruction: string;
   title: string;
+  scheduled?: boolean;
+  taskId?: string;
 }
 
 export interface DispatchResult {
   parentThreadId: ThreadId;
   tasks: DispatchedTask[];
+}
+
+export interface DispatchOptions {
+  scheduler?: TaskScheduler;
+  execute?: boolean;
+  maxDepth?: number;
+}
+
+function threadDepth(repo: Repository, threadId: ThreadId): number {
+  let depth = 0;
+  let current = repo.getThread(threadId);
+  const seen = new Set<string>();
+  while (current && current.parentThreadId) {
+    if (seen.has(current.id)) break;
+    seen.add(current.id);
+    depth += 1;
+    current = repo.getThread(current.parentThreadId);
+  }
+  return depth;
 }
 
 function truncate(text: string, max: number): string {
@@ -122,9 +144,12 @@ export function dispatchPrompt(
   bus: EventBus,
   parentThreadId: ThreadId,
   prompt: string,
+  options: DispatchOptions = {},
 ): DispatchResult {
   const parent = repo.getThread(parentThreadId);
   if (!parent) throw notFound(`Thread ${parentThreadId} not found`);
+  const maxDepth = options.maxDepth ?? options.scheduler?.maxDepth ?? 8;
+  const parentDepth = threadDepth(repo, parent.id);
 
   const parsed = parseMentions(prompt);
   const tasks: DispatchedTask[] = [];
@@ -145,6 +170,9 @@ export function dispatchPrompt(
     return { parentThreadId: parent.id, tasks };
   }
 
+  if (parentDepth + 1 > maxDepth) {
+    throw badRequest(`Delegation depth limit reached (${maxDepth})`);
+  }
   const resolved = resolveMentions(parsed, repo.listAgents());
   for (const target of resolved) {
     const instruction = target.instruction || parsed.prompt.trim();
@@ -168,12 +196,38 @@ export function dispatchPrompt(
       parentThreadId: parent.id,
       spawnedByToolCallId: null,
     });
+    let scheduled = false;
+    let taskId: string | undefined;
+    if (options.scheduler) {
+      bus.publish("task.delegated", {
+        parentThreadId: parent.id,
+        childThreadId: child.id,
+        fromAgent: parent.agentHandle,
+        toAgent: target.handle,
+        instruction,
+        title,
+        depth: parentDepth + 1,
+        permissionMode: child.permissionMode,
+      });
+      if (options.execute) {
+        const task = options.scheduler.submit({
+          threadId: child.id,
+          agentHandle: target.handle,
+          prompt: instruction,
+          execute: true,
+        });
+        scheduled = true;
+        taskId = task.id;
+      }
+    }
     tasks.push({
       handle: target.handle,
       threadId: child.id,
       childThreadId: child.id,
       instruction,
       title,
+      scheduled,
+      taskId,
     });
   }
 

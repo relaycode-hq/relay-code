@@ -18,6 +18,23 @@ import type { RelayEvent, RelayEventPayloads, RelayEventType } from "./events";
 import type { JsonObject, JsonValue } from "./json";
 import { MESSAGE_ROLES, type Message } from "./message";
 import { INTERACTION_MODES, PERMISSION_MODES } from "./modes";
+import {
+  HANDOFF_MODES,
+  ORCHESTRATOR_MESSAGE_KINDS,
+  type Handoff,
+  type OrchestratorMessage,
+} from "./orchestration";
+import {
+  PIPELINE_HANDOFF_TYPES,
+  PIPELINE_RUN_STATUSES,
+  PIPELINE_STAGE_STATUSES,
+  type Pipeline,
+  type PipelineArtifact,
+  type PipelineHandoffRule,
+  type PipelineRun,
+  type PipelineStage,
+  type PipelineStageState,
+} from "./pipeline";
 import { SESSION_STATUSES, type Session } from "./session";
 import { THREAD_STATUSES, type Thread } from "./thread";
 import { TOOL_CALL_STATUSES, type ToolCall } from "./tool-call";
@@ -145,6 +162,16 @@ function expectJsonObject(value: unknown, path: string): JsonObject {
 function expectNullableJsonValue(value: unknown, path: string): JsonValue | null {
   if (value === null) return null;
   return expectJsonValue(value, path);
+}
+
+function expectNullableJsonObject(value: unknown, path: string): JsonObject | null {
+  if (value === null) return null;
+  return expectJsonObject(value, path);
+}
+
+function expectBoolean(value: unknown, path: string): boolean {
+  if (typeof value !== "boolean") fail(path, "expected a boolean");
+  return value as boolean;
 }
 
 export function isJsonSerializable(value: unknown): value is JsonValue {
@@ -347,6 +374,236 @@ export function parseThreadWorktree(
   };
 }
 
+export function parseOrchestratorMessage(
+  value: unknown,
+  path = "orchestratorMessage",
+): OrchestratorMessage {
+  const o = expectRecord(value, path);
+  return {
+    id: expectNonEmptyString(o.id, `${path}.id`),
+    fromThreadId:
+      o.fromThreadId === null
+        ? null
+        : expectNonEmptyString(o.fromThreadId, `${path}.fromThreadId`),
+    toThreadId:
+      o.toThreadId === null
+        ? null
+        : expectNonEmptyString(o.toThreadId, `${path}.toThreadId`),
+    fromAgent:
+      o.fromAgent === null
+        ? null
+        : parseAgentHandle(o.fromAgent, `${path}.fromAgent`),
+    toAgent:
+      o.toAgent === null
+        ? null
+        : parseAgentHandle(o.toAgent, `${path}.toAgent`),
+    kind: expectEnum(o.kind, ORCHESTRATOR_MESSAGE_KINDS, `${path}.kind`),
+    content: expectString(o.content, `${path}.content`),
+    payload: expectJsonObject(o.payload, `${path}.payload`),
+    createdAt: expectTimestamp(o.createdAt, `${path}.createdAt`),
+  };
+}
+
+export function parseHandoff(value: unknown, path = "handoff"): Handoff {
+  const o = expectRecord(value, path);
+  return {
+    id: expectNonEmptyString(o.id, `${path}.id`),
+    sourceThreadId: expectNonEmptyString(
+      o.sourceThreadId,
+      `${path}.sourceThreadId`,
+    ),
+    targetThreadId: expectNonEmptyString(
+      o.targetThreadId,
+      `${path}.targetThreadId`,
+    ),
+    fromAgent:
+      o.fromAgent === null
+        ? null
+        : parseAgentHandle(o.fromAgent, `${path}.fromAgent`),
+    toAgent: parseAgentHandle(o.toAgent, `${path}.toAgent`),
+    mode: expectEnum(o.mode, HANDOFF_MODES, `${path}.mode`),
+    message: expectString(o.message, `${path}.message`),
+    context: expectJsonObject(o.context, `${path}.context`),
+    diff: expectNullableJsonObject(o.diff, `${path}.diff`),
+    createdAt: expectTimestamp(o.createdAt, `${path}.createdAt`),
+  };
+}
+
+export function parsePipelineHandoffRule(
+  value: unknown,
+  path = "handoffRule",
+): PipelineHandoffRule {
+  const o = expectRecord(value, path);
+  return {
+    type: expectEnum(o.type, PIPELINE_HANDOFF_TYPES, `${path}.type`),
+    nextStageId: expectNullableString(o.nextStageId, `${path}.nextStageId`),
+    onFailureStageId: expectNullableString(
+      o.onFailureStageId,
+      `${path}.onFailureStageId`,
+    ),
+    passArtifacts: expectStringArray(o.passArtifacts, `${path}.passArtifacts`),
+    condition: expectNullableString(o.condition, `${path}.condition`),
+    requireApproval: expectBoolean(
+      o.requireApproval,
+      `${path}.requireApproval`,
+    ),
+  };
+}
+
+export function parsePipelineStage(
+  value: unknown,
+  path = "stage",
+): PipelineStage {
+  const o = expectRecord(value, path);
+  return {
+    id: expectNonEmptyString(o.id, `${path}.id`),
+    name: expectNonEmptyString(o.name, `${path}.name`),
+    agentHandle: parseAgentHandle(o.agentHandle, `${path}.agentHandle`),
+    promptTemplate: expectString(o.promptTemplate, `${path}.promptTemplate`),
+    artifactKind:
+      o.artifactKind === null
+        ? null
+        : expectNonEmptyString(o.artifactKind, `${path}.artifactKind`),
+    handoffRule: parsePipelineHandoffRule(
+      o.handoffRule,
+      `${path}.handoffRule`,
+    ),
+    permissionMode:
+      o.permissionMode === null
+        ? null
+        : expectEnum(o.permissionMode, PERMISSION_MODES, `${path}.permissionMode`),
+    interactionMode:
+      o.interactionMode === null
+        ? null
+        : expectEnum(
+            o.interactionMode,
+            INTERACTION_MODES,
+            `${path}.interactionMode`,
+          ),
+  };
+}
+
+export function parsePipeline(value: unknown, path = "pipeline"): Pipeline {
+  const o = expectRecord(value, path);
+  if (!Array.isArray(o.stages)) fail(`${path}.stages`, "expected an array");
+  return {
+    id: expectNonEmptyString(o.id, `${path}.id`),
+    workspaceId:
+      o.workspaceId === null
+        ? null
+        : expectNonEmptyString(o.workspaceId, `${path}.workspaceId`),
+    name: expectNonEmptyString(o.name, `${path}.name`),
+    description: expectString(o.description, `${path}.description`),
+    stages: (o.stages as unknown[]).map((stage, index) =>
+      parsePipelineStage(stage, `${path}.stages[${index}]`),
+    ),
+    createdAt: expectTimestamp(o.createdAt, `${path}.createdAt`),
+    updatedAt: expectTimestamp(o.updatedAt, `${path}.updatedAt`),
+  };
+}
+
+export function parsePipelineArtifact(
+  value: unknown,
+  path = "artifact",
+): PipelineArtifact {
+  const o = expectRecord(value, path);
+  return {
+    id: expectNonEmptyString(o.id, `${path}.id`),
+    kind: expectNonEmptyString(o.kind, `${path}.kind`),
+    content: expectString(o.content, `${path}.content`),
+    data: expectNullableJsonValue(o.data, `${path}.data`),
+    stageId: expectNonEmptyString(o.stageId, `${path}.stageId`),
+    stageIndex: expectNonNegativeInteger(o.stageIndex, `${path}.stageIndex`),
+    threadId:
+      o.threadId === null
+        ? null
+        : expectNonEmptyString(o.threadId, `${path}.threadId`),
+    createdAt: expectTimestamp(o.createdAt, `${path}.createdAt`),
+  };
+}
+
+export function parsePipelineStageState(
+  value: unknown,
+  path = "stageState",
+): PipelineStageState {
+  const o = expectRecord(value, path);
+  if (!Array.isArray(o.artifacts)) {
+    fail(`${path}.artifacts`, "expected an array");
+  }
+  return {
+    index: expectNonNegativeInteger(o.index, `${path}.index`),
+    stageId: expectNonEmptyString(o.stageId, `${path}.stageId`),
+    name: expectNonEmptyString(o.name, `${path}.name`),
+    agentHandle: parseAgentHandle(o.agentHandle, `${path}.agentHandle`),
+    threadId:
+      o.threadId === null
+        ? null
+        : expectNonEmptyString(o.threadId, `${path}.threadId`),
+    status: expectEnum(o.status, PIPELINE_STAGE_STATUSES, `${path}.status`),
+    prompt: expectNullableString(o.prompt, `${path}.prompt`),
+    output: expectNullableString(o.output, `${path}.output`),
+    artifacts: (o.artifacts as unknown[]).map((artifact, index) =>
+      parsePipelineArtifact(artifact, `${path}.artifacts[${index}]`),
+    ),
+    error: expectNullableString(o.error, `${path}.error`),
+    startedAt: expectNullableTimestamp(o.startedAt, `${path}.startedAt`),
+    completedAt: expectNullableTimestamp(o.completedAt, `${path}.completedAt`),
+  };
+}
+
+export function parsePipelineRun(
+  value: unknown,
+  path = "pipelineRun",
+): PipelineRun {
+  const o = expectRecord(value, path);
+  if (!Array.isArray(o.stages)) fail(`${path}.stages`, "expected an array");
+  if (!Array.isArray(o.artifacts)) {
+    fail(`${path}.artifacts`, "expected an array");
+  }
+  return {
+    id: expectNonEmptyString(o.id, `${path}.id`),
+    pipelineId: expectNonEmptyString(o.pipelineId, `${path}.pipelineId`),
+    pipelineName: expectNonEmptyString(o.pipelineName, `${path}.pipelineName`),
+    definition: parsePipeline(o.definition, `${path}.definition`),
+    workspaceId: expectNonEmptyString(o.workspaceId, `${path}.workspaceId`),
+    parentThreadId:
+      o.parentThreadId === null
+        ? null
+        : expectNonEmptyString(o.parentThreadId, `${path}.parentThreadId`),
+    rootThreadId:
+      o.rootThreadId === null
+        ? null
+        : expectNonEmptyString(o.rootThreadId, `${path}.rootThreadId`),
+    status: expectEnum(o.status, PIPELINE_RUN_STATUSES, `${path}.status`),
+    currentStageIndex: expectNonNegativeInteger(
+      o.currentStageIndex,
+      `${path}.currentStageIndex`,
+    ),
+    input: expectString(o.input, `${path}.input`),
+    stages: (o.stages as unknown[]).map((stage, index) =>
+      parsePipelineStageState(stage, `${path}.stages[${index}]`),
+    ),
+    artifacts: (o.artifacts as unknown[]).map((artifact, index) =>
+      parsePipelineArtifact(artifact, `${path}.artifacts[${index}]`),
+    ),
+    autoRun: expectBoolean(o.autoRun, `${path}.autoRun`),
+    permissionMode: expectEnum(
+      o.permissionMode,
+      PERMISSION_MODES,
+      `${path}.permissionMode`,
+    ),
+    interactionMode: expectEnum(
+      o.interactionMode,
+      INTERACTION_MODES,
+      `${path}.interactionMode`,
+    ),
+    error: expectNullableString(o.error, `${path}.error`),
+    createdAt: expectTimestamp(o.createdAt, `${path}.createdAt`),
+    updatedAt: expectTimestamp(o.updatedAt, `${path}.updatedAt`),
+    completedAt: expectNullableTimestamp(o.completedAt, `${path}.completedAt`),
+  };
+}
+
 export function parseSession(value: unknown, path = "session"): Session {
   const o = expectRecord(value, path);
   return {
@@ -377,6 +634,19 @@ const RELAY_EVENT_TYPE_SET: ReadonlySet<string> = new Set<RelayEventType>([
   "diff.updated",
   "thread.spawned",
   "agent.status.changed",
+  "task.delegated",
+  "task.started",
+  "task.completed",
+  "task.failed",
+  "orchestrator.message.sent",
+  "thread.handoff",
+  "pipeline.run.started",
+  "pipeline.run.updated",
+  "pipeline.run.completed",
+  "pipeline.run.failed",
+  "pipeline.stage.started",
+  "pipeline.stage.completed",
+  "pipeline.stage.failed",
 ]);
 
 function parsePayload(type: RelayEventType, value: unknown): unknown {
@@ -486,6 +756,98 @@ function parsePayload(type: RelayEventType, value: unknown): unknown {
           `${path}.status`,
         ),
         lastSeenAt: expectTimestamp(payload.lastSeenAt, `${path}.lastSeenAt`),
+      };
+
+    case "task.delegated":
+      return {
+        parentThreadId: expectNonEmptyString(
+          payload.parentThreadId,
+          `${path}.parentThreadId`,
+        ),
+        childThreadId: expectNonEmptyString(
+          payload.childThreadId,
+          `${path}.childThreadId`,
+        ),
+        fromAgent:
+          payload.fromAgent === null
+            ? null
+            : parseAgentHandle(payload.fromAgent, `${path}.fromAgent`),
+        toAgent: parseAgentHandle(payload.toAgent, `${path}.toAgent`),
+        instruction: expectString(payload.instruction, `${path}.instruction`),
+        title: expectString(payload.title, `${path}.title`),
+        depth: expectNonNegativeInteger(payload.depth, `${path}.depth`),
+        permissionMode: expectNonEmptyString(
+          payload.permissionMode,
+          `${path}.permissionMode`,
+        ),
+      };
+
+    case "task.started":
+      return {
+        threadId: expectNonEmptyString(payload.threadId, `${path}.threadId`),
+        agentHandle: parseAgentHandle(
+          payload.agentHandle,
+          `${path}.agentHandle`,
+        ),
+        parentThreadId:
+          payload.parentThreadId === null
+            ? null
+            : expectNonEmptyString(
+                payload.parentThreadId,
+                `${path}.parentThreadId`,
+              ),
+      };
+
+    case "task.completed":
+      return {
+        threadId: expectNonEmptyString(payload.threadId, `${path}.threadId`),
+        agentHandle: parseAgentHandle(
+          payload.agentHandle,
+          `${path}.agentHandle`,
+        ),
+        exitCode:
+          payload.exitCode === null
+            ? null
+            : expectNonNegativeInteger(payload.exitCode, `${path}.exitCode`),
+      };
+
+    case "task.failed":
+      return {
+        threadId: expectNonEmptyString(payload.threadId, `${path}.threadId`),
+        agentHandle: parseAgentHandle(
+          payload.agentHandle,
+          `${path}.agentHandle`,
+        ),
+        error: expectString(payload.error, `${path}.error`),
+      };
+
+    case "orchestrator.message.sent":
+      return {
+        message: parseOrchestratorMessage(
+          payload.message,
+          `${path}.message`,
+        ),
+      };
+
+    case "thread.handoff":
+      return {
+        handoff: parseHandoff(payload.handoff, `${path}.handoff`),
+      };
+
+    case "pipeline.run.started":
+    case "pipeline.run.updated":
+    case "pipeline.run.completed":
+    case "pipeline.run.failed":
+      return {
+        run: parsePipelineRun(payload.run, `${path}.run`),
+      };
+
+    case "pipeline.stage.started":
+    case "pipeline.stage.completed":
+    case "pipeline.stage.failed":
+      return {
+        run: parsePipelineRun(payload.run, `${path}.run`),
+        stage: parsePipelineStageState(payload.stage, `${path}.stage`),
       };
   }
 }

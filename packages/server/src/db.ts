@@ -107,6 +107,62 @@ CREATE TABLE IF NOT EXISTS thread_worktrees (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_thread_worktrees_workspace ON thread_worktrees(workspace_id);
+
+CREATE TABLE IF NOT EXISTS orchestrator_messages (
+  id TEXT PRIMARY KEY,
+  from_thread_id TEXT,
+  to_thread_id TEXT,
+  from_agent TEXT,
+  to_agent TEXT,
+  kind TEXT NOT NULL,
+  content TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_orch_messages_to_thread ON orchestrator_messages(to_thread_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_orch_messages_from_thread ON orchestrator_messages(from_thread_id, created_at);
+
+CREATE TABLE IF NOT EXISTS handoffs (
+  id TEXT PRIMARY KEY,
+  source_thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+  target_thread_id TEXT NOT NULL,
+  from_agent TEXT,
+  to_agent TEXT NOT NULL,
+  mode TEXT NOT NULL,
+  message TEXT NOT NULL,
+  context_json TEXT NOT NULL,
+  diff_json TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_handoffs_source ON handoffs(source_thread_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_handoffs_target ON handoffs(target_thread_id, created_at);
+
+CREATE TABLE IF NOT EXISTS pipelines (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL,
+  stages_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pipelines_name ON pipelines(name);
+CREATE INDEX IF NOT EXISTS idx_pipelines_workspace ON pipelines(workspace_id);
+
+CREATE TABLE IF NOT EXISTS pipeline_runs (
+  id TEXT PRIMARY KEY,
+  pipeline_id TEXT NOT NULL,
+  workspace_id TEXT NOT NULL,
+  status TEXT NOT NULL,
+  current_stage_index INTEGER NOT NULL DEFAULT 0,
+  state_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  completed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_pipeline_runs_pipeline ON pipeline_runs(pipeline_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_pipeline_runs_status ON pipeline_runs(status);
+CREATE INDEX IF NOT EXISTS idx_pipeline_runs_workspace ON pipeline_runs(workspace_id);
 `;
 
 function ensureColumn(

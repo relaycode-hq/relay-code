@@ -1,14 +1,18 @@
 import type { Server, ServerWebSocket } from "bun";
 import {
+  ORCHESTRATOR_MESSAGE_KINDS,
   ValidationError,
   type AgentAdapterType,
   type AgentHandle,
   type AgentStatus,
   type ApprovalStatus,
+  type HandoffMode,
   type InteractionMode,
   type JsonObject,
   type JsonValue,
+  type OrchestratorMessageKind,
   type PermissionMode,
+  type PipelineRunStatus,
   type RelayEvent,
   type ThreadId,
   type ThreadStatus,
@@ -31,9 +35,23 @@ import {
   type ResolveDecision,
 } from "./gatekeeper";
 import { GitError } from "./git";
+import { ORCHESTRATOR_MCP_TOOLS, OrchestratorMcpServer } from "./mcp";
 import { dispatchPrompt, MentionResolutionError } from "./mentions";
+import {
+  effectivePermissionMode,
+  OrchestratorService,
+} from "./orchestrator";
+import {
+  PipelineService,
+  type AdvanceRunInput,
+  type PipelineArtifactInput,
+  type PipelineInput,
+  type PipelineStageInput,
+  type StartRunInput,
+} from "./pipeline-service";
 import { AgentRegistry, normalizeHandle, type UpdateAgentPatch } from "./registry";
 import { Repository } from "./repository";
+import { TaskScheduler } from "./scheduler";
 import {
   WorktreeManager,
   createScratchWorkspace,
@@ -55,6 +73,10 @@ export interface DaemonContext {
   worktrees: WorktreeManager;
   checkpoints: CheckpointService;
   gatekeeper: Gatekeeper;
+  orchestrator: OrchestratorService;
+  scheduler: TaskScheduler;
+  pipelines: PipelineService;
+  mcp: OrchestratorMcpServer;
   startedAt: number;
 }
 
@@ -68,6 +90,14 @@ export interface Daemon {
   worktrees: WorktreeManager;
   checkpoints: CheckpointService;
   gatekeeper: Gatekeeper;
+  orchestrator: OrchestratorService;
+  orchestratorService: OrchestratorService;
+  scheduler: TaskScheduler;
+  taskScheduler: TaskScheduler;
+  pipelines: PipelineService;
+  pipelineService: PipelineService;
+  mcp: OrchestratorMcpServer;
+  mcpServer: OrchestratorMcpServer;
 
   readonly url: string;
 
@@ -145,6 +175,18 @@ function optionalBoolean(
   return value;
 }
 
+function optionalNumber(
+  body: Record<string, unknown>,
+  key: string,
+): number | undefined {
+  const value = body[key];
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw badRequest(`"${key}" must be a number`);
+  }
+  return value;
+}
+
 function optionalStringArray(
   body: Record<string, unknown>,
   key: string,
@@ -215,6 +257,113 @@ function requireAgent(ctx: DaemonContext, rawHandle: string): AgentHandle {
   return handle;
 }
 
+function pickString(
+  body: Record<string, unknown>,
+  keys: string[],
+): string | undefined {
+  for (const key of keys) {
+    const value = body[key];
+    if (typeof value === "string" && value.trim().length > 0) return value;
+  }
+  return undefined;
+}
+
+function requirePickString(
+  body: Record<string, unknown>,
+  keys: string[],
+  label: string,
+): string {
+  const value = pickString(body, keys);
+  if (value === undefined) {
+    throw badRequest(`"${label}" is required and must be a non-empty string`);
+  }
+  return value;
+}
+
+function pickOptionalJsonValue(
+  body: Record<string, unknown>,
+  keys: string[],
+): JsonValue | undefined {
+  for (const key of keys) {
+    if (body[key] !== undefined) return body[key] as JsonValue;
+  }
+  return undefined;
+}
+
+function pickOptionalObject(
+  body: Record<string, unknown>,
+  keys: string[],
+): JsonObject | undefined {
+  for (const key of keys) {
+    const value = body[key];
+    if (
+      typeof value === "object" &&
+      value !== null &&
+      !Array.isArray(value)
+    ) {
+      return value as JsonObject;
+    }
+  }
+  return undefined;
+}
+
+function parseMessageKind(raw: string | undefined): OrchestratorMessageKind | undefined {
+  if (raw === undefined) return undefined;
+  if (!(ORCHESTRATOR_MESSAGE_KINDS as readonly string[]).includes(raw)) {
+    throw badRequest(
+      `"kind" must be one of: ${ORCHESTRATOR_MESSAGE_KINDS.join(", ")}`,
+    );
+  }
+  return raw as OrchestratorMessageKind;
+}
+
+function parseHandoffMode(raw: string | undefined): HandoffMode | undefined {
+  if (raw === undefined) return undefined;
+  if (raw !== "switch" && raw !== "send") {
+    throw badRequest('"mode" must be switch or send');
+  }
+  return raw;
+}
+
+function parseScope(value: string | null): "all" | "staged" | "unstaged" {
+  const scope = value ?? "all";
+  if (scope !== "all" && scope !== "staged" && scope !== "unstaged") {
+    throw badRequest('"scope" must be all, staged, or unstaged');
+  }
+  return scope;
+}
+
+function parseStageInputs(value: unknown): PipelineStageInput[] {
+  if (!Array.isArray(value)) {
+    throw badRequest('"stages" must be an array');
+  }
+  return value as PipelineStageInput[];
+}
+
+function orchestrationDelegateResponse(result: {
+  thread: unknown;
+  parentThreadId: string;
+  handle: string;
+  instruction: string;
+  prompt: string;
+  title: string;
+  depth: number;
+  permissionMode: string;
+  interactionMode: string;
+  task: unknown;
+  scheduled: boolean;
+  queued: boolean;
+}): Record<string, unknown> {
+  const thread = result.thread as { id?: string };
+  return {
+    ...result,
+    threadId: thread.id ?? null,
+    childThreadId: thread.id ?? null,
+    agentHandle: result.handle,
+    delegation: result,
+  };
+}
+
 async function handleRequest(
   req: Request,
   url: URL,
@@ -226,7 +375,7 @@ async function handleRequest(
   }
   const rawSegments = url.pathname.split("/").filter(Boolean);
 
-  const segments: string[] = [];
+  let segments: string[] = [];
   for (const part of rawSegments) {
     try {
       segments.push(decodeURIComponent(part));
@@ -235,6 +384,12 @@ async function handleRequest(
     }
   }
   if (segments[0] !== "api") throw notFound("Not found");
+  if (segments[1] === "pipelines" && segments[2] === "runs") {
+    segments = ["api", "pipeline-runs", ...segments.slice(3)];
+  }
+  if (segments[1] === "orchestration") {
+    segments = ["api", "orchestrator", ...segments.slice(2)];
+  }
   const resource = segments[1];
   const id = segments[2];
   const sub = segments[3];
@@ -334,11 +489,25 @@ async function handleRequest(
           }
           const agentHandle = requireAgent(ctx, requiredString(body, "agentHandle"));
           const parentThreadId = optionalNullableString(body, "parentThreadId") ?? null;
-          if (parentThreadId !== null && !ctx.repo.getThread(parentThreadId)) {
+          const parentThread =
+            parentThreadId !== null ? ctx.repo.getThread(parentThreadId) : null;
+          if (parentThreadId !== null && !parentThread) {
             throw notFound(`Parent thread ${parentThreadId} not found`);
+          }
+          if (parentThread && parentThread.workspaceId !== workspaceId) {
+            throw badRequest("Child thread must belong to the parent workspace");
           }
           const spawnedByToolCallId =
             optionalNullableString(body, "spawnedByToolCallId") ?? null;
+          const requestedPermission = optionalString(body, "permissionMode") as
+            | PermissionMode
+            | undefined;
+          const permissionMode = parentThread
+            ? effectivePermissionMode(parentThread.permissionMode, requestedPermission)
+            : requestedPermission;
+          const interactionMode = (optionalString(body, "interactionMode") as
+            | InteractionMode
+            | undefined) ?? parentThread?.interactionMode;
           const thread = ctx.repo.createThread({
             workspaceId,
             parentThreadId,
@@ -346,12 +515,8 @@ async function handleRequest(
             title: requiredString(body, "title"),
             agentHandle,
             status: optionalString(body, "status") as ThreadStatus | undefined,
-            interactionMode: optionalString(body, "interactionMode") as
-              | InteractionMode
-              | undefined,
-            permissionMode: optionalString(body, "permissionMode") as
-              | PermissionMode
-              | undefined,
+            interactionMode,
+            permissionMode,
           });
           if (thread.parentThreadId !== null) {
             ctx.bus.publish("thread.spawned", {
@@ -374,10 +539,24 @@ async function handleRequest(
         }
         if (method === "PATCH") {
           const body = await readJsonBody(req);
-          if (!ctx.repo.getThread(threadId)) {
+          const existingThread = ctx.repo.getThread(threadId);
+          if (!existingThread) {
             throw notFound(`Thread ${threadId} not found`);
           }
           const agentHandleRaw = optionalString(body, "agentHandle");
+          const requestedPermission = optionalString(body, "permissionMode") as
+            | PermissionMode
+            | undefined;
+          let permissionMode = requestedPermission;
+          if (existingThread.parentThreadId && requestedPermission) {
+            const parent = ctx.repo.getThread(existingThread.parentThreadId);
+            if (parent) {
+              permissionMode = effectivePermissionMode(
+                parent.permissionMode,
+                requestedPermission,
+              );
+            }
+          }
           const updated = ctx.repo.updateThread(threadId, {
             title: optionalString(body, "title"),
             agentHandle:
@@ -388,9 +567,7 @@ async function handleRequest(
             interactionMode: optionalString(body, "interactionMode") as
               | InteractionMode
               | undefined,
-            permissionMode: optionalString(body, "permissionMode") as
-              | PermissionMode
-              | undefined,
+            permissionMode,
           });
           if (!updated) throw notFound(`Thread ${threadId} not found`);
           return json(updated);
@@ -416,6 +593,31 @@ async function handleRequest(
         }
         return json({ messages: ctx.repo.listMessages(threadId) });
       }
+      if (sub === "messages" && method === "POST") {
+        if (!ctx.repo.getThread(threadId)) {
+          throw notFound(`Thread ${threadId} not found`);
+        }
+        const body = await readJsonBody(req);
+        const content = requirePickString(body, ["content", "message", "text"], "content");
+        const result = ctx.orchestrator.sendMessage({
+          fromThreadId: threadId,
+          toThreadId: pickString(body, ["toThreadId", "targetThreadId"]),
+          toAgent: pickString(body, ["toAgent", "agent", "agentHandle", "handle"]),
+          kind: parseMessageKind(optionalString(body, "kind")),
+          content,
+          payload: pickOptionalObject(body, ["payload"]),
+          includeContext: optionalBoolean(body, "includeContext"),
+          includeDiff:
+            optionalBoolean(body, "includeDiff") ?? optionalBoolean(body, "attachDiff"),
+          context: pickOptionalObject(body, ["context"]),
+        });
+        return json({
+          ...result,
+          orchestratorMessage: result.message,
+          toThreadId: result.thread.id,
+          fromThreadId: result.message.fromThreadId,
+        });
+      }
       if (sub === "tool-calls" && method === "GET") {
         if (!ctx.repo.getThread(threadId)) {
           throw notFound(`Thread ${threadId} not found`);
@@ -431,7 +633,15 @@ async function handleRequest(
             : ctx.checkpoints.createTurnCheckpoint(threadId, {
                 label: "Before prompt",
               });
-        const dispatched = dispatchPrompt(ctx.repo, ctx.bus, threadId, prompt);
+        const execute =
+          optionalBoolean(body, "execute") ??
+          optionalBoolean(body, "run") ??
+          false;
+        const dispatched = dispatchPrompt(ctx.repo, ctx.bus, threadId, prompt, {
+          scheduler: ctx.scheduler,
+          execute,
+          maxDepth: ctx.scheduler.maxDepth,
+        });
         return json({ ...dispatched, checkpoint });
       }
       if (sub === "worktree") {
@@ -459,17 +669,30 @@ async function handleRequest(
         }
       }
       if (sub === "diff" && method === "GET") {
-        const scopeRaw = url.searchParams.get("scope") ?? "all";
-        if (scopeRaw !== "all" && scopeRaw !== "staged" && scopeRaw !== "unstaged") {
-          throw badRequest('"scope" must be all, staged, or unstaged');
+        if (!ctx.repo.getThread(threadId)) {
+          throw notFound(`Thread ${threadId} not found`);
         }
-        const scoped = ctx.worktrees.diff(threadId, scopeRaw);
-        const diffs = ctx.worktrees.buildSharedDiffs(threadId, scopeRaw);
+        const scopeRaw = parseScope(url.searchParams.get("scope"));
+        const includeParam =
+          url.searchParams.get("includeChildren") ??
+          url.searchParams.get("recursive") ??
+          url.searchParams.get("rollup");
+        const includeChildren =
+          includeParam === "1" ||
+          includeParam === "true" ||
+          includeParam === "yes";
+        const inspected = ctx.orchestrator.inspectDiff(
+          threadId,
+          scopeRaw,
+          includeChildren,
+        );
         const publish = url.searchParams.get("publish");
         if (publish === "1" || publish === "true") {
-          for (const diff of diffs) ctx.bus.publish("diff.updated", { diff });
+          for (const diff of inspected.diffs ?? []) {
+            ctx.bus.publish("diff.updated", { diff });
+          }
         }
-        return json({ ...scoped, diffs });
+        return json(inspected);
       }
       if (sub === "stage" && method === "POST") {
         const body = await readJsonBody(req);
@@ -539,6 +762,209 @@ async function handleRequest(
         });
         return json(result);
       }
+      if (sub === "context" && method === "GET") {
+        const threadContext = ctx.orchestrator.getContext(threadId);
+        const tree = ctx.orchestrator.getThreadTree(threadId);
+        return json({ ...threadContext, threadId, tree });
+      }
+      if (sub === "tree" && method === "GET") {
+        const tree = ctx.orchestrator.getThreadTree(threadId);
+        const rollup = ctx.orchestrator.getThreadRollup(threadId);
+        return json({ ...tree, threadId, tree, rollup });
+      }
+      if ((sub === "rollup" || sub === "progress") && method === "GET") {
+        const rollup = ctx.orchestrator.getThreadRollup(threadId);
+        return json({ ...rollup, threadId, rollup });
+      }
+      if (sub === "approvals" && method === "GET") {
+        if (!ctx.repo.getThread(threadId)) {
+          throw notFound(`Thread ${threadId} not found`);
+        }
+        const includeParam =
+          url.searchParams.get("includeChildren") ??
+          url.searchParams.get("rollup");
+        const includeChildren =
+          includeParam === "1" ||
+          includeParam === "true" ||
+          includeParam === "yes";
+        const status = url.searchParams.get("status") ?? undefined;
+        const filter: { threadId?: string; status?: ApprovalStatus } = {};
+        if (status) filter.status = status as ApprovalStatus;
+        if (includeChildren) {
+          const tree = ctx.orchestrator.getThreadTree(threadId);
+          const approvals = filter.status
+            ? tree.approvals.filter((approval) => approval.status === filter.status)
+            : tree.approvals;
+          return json({
+            approvals,
+            pendingApprovals: approvals.filter(
+              (approval) => approval.status === "pending",
+            ),
+          });
+        }
+        filter.threadId = threadId;
+        const approvals = ctx.repo.listApprovals(filter);
+        return json({
+          approvals,
+          pendingApprovals: approvals.filter(
+            (approval) => approval.status === "pending",
+          ),
+        });
+      }
+      if (sub === "handoff" && method === "POST") {
+        if (!ctx.repo.getThread(threadId)) {
+          throw notFound(`Thread ${threadId} not found`);
+        }
+        const body = await readJsonBody(req);
+        const agentRaw = requirePickString(
+          body,
+          [
+            "agent",
+            "agentHandle",
+            "toAgent",
+            "handle",
+            "alias",
+            "to",
+            "target",
+            "targetAgent",
+          ],
+          "agent",
+        );
+        const result = ctx.orchestrator.handoff(threadId, {
+          agentHandle: agentRaw,
+          mode: parseHandoffMode(optionalString(body, "mode")),
+          message: optionalString(body, "message") ?? optionalString(body, "content"),
+          messageId: optionalString(body, "messageId"),
+          includeContext: optionalBoolean(body, "includeContext"),
+          includeDiff:
+            optionalBoolean(body, "includeDiff") ?? optionalBoolean(body, "attachDiff"),
+          context: pickOptionalObject(body, ["context"]),
+          diff: pickOptionalObject(body, ["diff"]),
+          toThreadId: optionalString(body, "toThreadId"),
+          title: optionalString(body, "title"),
+        });
+        return json(result);
+      }
+      if (sub === "handoffs" && method === "GET") {
+        if (!ctx.repo.getThread(threadId)) {
+          throw notFound(`Thread ${threadId} not found`);
+        }
+        return json({
+          handoffs: ctx.repo.listHandoffs({ threadId }),
+        });
+      }
+      if (
+        (sub === "orchestrator-messages" || sub === "delegations") &&
+        method === "GET"
+      ) {
+        if (!ctx.repo.getThread(threadId)) {
+          throw notFound(`Thread ${threadId} not found`);
+        }
+        return json({
+          messages: ctx.repo.listOrchestratorMessages({ threadId }),
+        });
+      }
+      if (sub === "delegate" && method === "POST") {
+        if (!ctx.repo.getThread(threadId)) {
+          throw notFound(`Thread ${threadId} not found`);
+        }
+        const body = await readJsonBody(req);
+        const agentRaw = requirePickString(
+          body,
+          ["agent", "agentHandle", "handle", "toAgent", "to"],
+          "agent",
+        );
+        const instruction = requirePickString(
+          body,
+          ["instruction", "prompt", "task", "message"],
+          "instruction",
+        );
+        const result = ctx.scheduler.delegate({
+          parentThreadId: threadId,
+          agentHandle: agentRaw,
+          instruction,
+          title: optionalString(body, "title"),
+          spawnedByToolCallId:
+            optionalNullableString(body, "spawnedByToolCallId") ?? null,
+          permissionMode: optionalString(body, "permissionMode") as
+            | PermissionMode
+            | undefined,
+          interactionMode: optionalString(body, "interactionMode") as
+            | InteractionMode
+            | undefined,
+          context: pickOptionalJsonValue(body, ["context"]),
+          artifacts: pickOptionalJsonValue(body, ["artifacts"]),
+          execute:
+            optionalBoolean(body, "execute") ?? optionalBoolean(body, "run"),
+        });
+        return json(orchestrationDelegateResponse(result));
+      }
+      if (sub === "pipeline-run" && method === "GET") {
+        if (!ctx.repo.getThread(threadId)) {
+          throw notFound(`Thread ${threadId} not found`);
+        }
+        const found = ctx.pipelines.findRunByThread(threadId);
+        if (!found) {
+          throw notFound(`Thread ${threadId} is not part of a pipeline run`);
+        }
+        return json({ ...found, run: found.run });
+      }
+      if (
+        (sub === "complete-stage" ||
+          sub === "pipeline-run" ||
+          sub === "complete-pipeline-stage") &&
+        method === "POST"
+      ) {
+        if (!ctx.repo.getThread(threadId)) {
+          throw notFound(`Thread ${threadId} not found`);
+        }
+        const body = await readJsonBody(req);
+        const rawArtifacts = body.artifacts;
+        const artifacts = Array.isArray(rawArtifacts)
+          ? (rawArtifacts as PipelineArtifactInput[])
+          : undefined;
+        const found = ctx.pipelines.findRunByThread(threadId);
+        if (!found) {
+          throw notFound(`Thread ${threadId} is not part of a pipeline run`);
+        }
+        const advance =
+          optionalBoolean(body, "advance") === true ||
+          sub === "complete-pipeline-stage";
+        if (advance) {
+          const input: AdvanceRunInput = {
+            output: optionalString(body, "output") ?? optionalString(body, "result"),
+            status:
+              optionalString(body, "status") === "failed"
+                ? "failed"
+                : optionalString(body, "status") === "completed"
+                  ? "completed"
+                  : undefined,
+            error: optionalString(body, "error"),
+            artifacts,
+            outputKind: optionalString(body, "outputKind"),
+            nextStageIndex: optionalNumber(body, "nextStageIndex"),
+            approve: optionalBoolean(body, "approve"),
+          };
+          const run = ctx.pipelines.advanceRun(found.run.id, {
+            ...input,
+            stageIndex: found.stageIndex,
+          });
+          return json({ ...run, run });
+        }
+        const run = ctx.pipelines.completeStage(found.run.id, found.stageIndex, {
+          output: optionalString(body, "output") ?? optionalString(body, "result"),
+          status:
+            optionalString(body, "status") === "failed"
+              ? "failed"
+              : optionalString(body, "status") === "completed"
+                ? "completed"
+                : undefined,
+          error: optionalString(body, "error"),
+          artifacts,
+          outputKind: optionalString(body, "outputKind"),
+        });
+        return json({ ...run, run });
+      }
       break;
     }
 
@@ -605,6 +1031,20 @@ async function handleRequest(
         if (method === "GET") {
           const status = url.searchParams.get("status") ?? undefined;
           const threadId = url.searchParams.get("threadId") ?? undefined;
+          const rollupParam =
+            url.searchParams.get("includeChildren") ??
+            url.searchParams.get("rollup");
+          const includeChildren =
+            rollupParam === "1" ||
+            rollupParam === "true" ||
+            rollupParam === "yes";
+          if (threadId && includeChildren) {
+            const tree = ctx.orchestrator.getThreadTree(threadId);
+            const approvals = status
+              ? tree.approvals.filter((approval) => approval.status === status)
+              : tree.approvals;
+            return json({ approvals });
+          }
           return json({
             approvals: ctx.repo.listApprovals({
               status: status as ApprovalStatus | undefined,
@@ -683,6 +1123,617 @@ async function handleRequest(
       break;
     }
 
+    case "orchestrator": {
+      if (id === undefined) {
+        if (method === "GET") {
+          return json({
+            ...ctx.orchestrator.listPeers(),
+            stats: ctx.scheduler.stats(),
+          });
+        }
+        break;
+      }
+      if (id === "tools" || id === "mcp-tools") {
+        if (method !== "GET") break;
+        return json({ tools: ORCHESTRATOR_MCP_TOOLS });
+      }
+      if (id === "agents" || id === "peers" || id === "list_agents" || id === "list_peers") {
+        if (method !== "GET") break;
+        const threadId = url.searchParams.get("threadId") ?? undefined;
+        const peers = ctx.orchestrator.listPeers(threadId);
+        return json({ ...peers, count: peers.agents.length });
+      }
+      if (id === "messages") {
+        if (method === "GET") {
+          return json({
+            messages: ctx.repo.listOrchestratorMessages({
+              threadId: url.searchParams.get("threadId") ?? undefined,
+              fromThreadId: url.searchParams.get("fromThreadId") ?? undefined,
+              toThreadId: url.searchParams.get("toThreadId") ?? undefined,
+              kind: parseMessageKind(url.searchParams.get("kind") ?? undefined),
+            }),
+          });
+        }
+        if (method === "POST") {
+          const body = await readJsonBody(req);
+          const content = requirePickString(
+            body,
+            ["content", "message", "text"],
+            "content",
+          );
+          const result = ctx.orchestrator.sendMessage({
+            fromThreadId:
+              pickString(body, ["fromThreadId", "sourceThreadId", "threadId"]) ??
+              null,
+            toThreadId: pickString(body, ["toThreadId", "targetThreadId"]),
+            toAgent: pickString(body, [
+              "toAgent",
+              "agent",
+              "agentHandle",
+              "handle",
+              "to",
+            ]),
+            kind: parseMessageKind(optionalString(body, "kind")),
+            content,
+            payload: pickOptionalObject(body, ["payload"]),
+            includeContext: optionalBoolean(body, "includeContext"),
+            includeDiff:
+              optionalBoolean(body, "includeDiff") ??
+              optionalBoolean(body, "attachDiff"),
+            context: pickOptionalObject(body, ["context"]),
+          });
+          return json({
+            ...result,
+            orchestratorMessage: result.message,
+            toThreadId: result.thread.id,
+            fromThreadId: result.message.fromThreadId,
+          });
+        }
+        break;
+      }
+      if (id === "delegate" || id === "delegate_task") {
+        if (method !== "POST") break;
+        const body = await readJsonBody(req);
+        const parentThreadId = requirePickString(
+          body,
+          ["parentThreadId", "threadId", "fromThreadId", "sourceThreadId"],
+          "parentThreadId",
+        );
+        const agentRaw = requirePickString(
+          body,
+          ["agent", "agentHandle", "handle", "toAgent", "to"],
+          "agent",
+        );
+        const instruction = requirePickString(
+          body,
+          ["instruction", "prompt", "task", "message", "content"],
+          "instruction",
+        );
+        const result = ctx.scheduler.delegate({
+          parentThreadId,
+          agentHandle: agentRaw,
+          instruction,
+          title: optionalString(body, "title"),
+          spawnedByToolCallId:
+            optionalNullableString(body, "spawnedByToolCallId") ??
+            optionalNullableString(body, "toolCallId") ??
+            null,
+          permissionMode: optionalString(body, "permissionMode") as
+            | PermissionMode
+            | undefined,
+          interactionMode: optionalString(body, "interactionMode") as
+            | InteractionMode
+            | undefined,
+          context: pickOptionalJsonValue(body, ["context"]),
+          artifacts: pickOptionalJsonValue(body, ["artifacts"]),
+          execute:
+            optionalBoolean(body, "execute") ?? optionalBoolean(body, "run"),
+        });
+        return json(orchestrationDelegateResponse(result));
+      }
+      if (id === "diff" || id === "inspect_diff" || id === "thread_diff") {
+        if (method !== "GET" && method !== "POST") break;
+        const body = method === "POST" ? await readJsonBody(req) : {};
+        const threadId =
+          pickString(body, ["threadId", "sourceThreadId", "fromThreadId"]) ??
+          url.searchParams.get("threadId") ??
+          url.searchParams.get("sourceThreadId");
+        if (!threadId) {
+          throw badRequest('"threadId" is required');
+        }
+        const scope = parseScope(
+          pickString(body, ["scope"]) ?? url.searchParams.get("scope"),
+        );
+        const includeParam =
+          optionalBoolean(body, "includeChildren") ??
+          optionalBoolean(body, "recursive") ??
+          optionalBoolean(body, "rollup");
+        const includeChildren =
+          includeParam ??
+          ["1", "true", "yes"].includes(
+            url.searchParams.get("includeChildren") ??
+              url.searchParams.get("recursive") ??
+              url.searchParams.get("rollup") ??
+              "",
+          );
+        return json(
+          ctx.orchestrator.inspectDiff(threadId, scope, includeChildren),
+        );
+      }
+      if (id === "context" || id === "thread_context") {
+        if (method !== "GET") break;
+        const threadId =
+          url.searchParams.get("threadId") ??
+          url.searchParams.get("sourceThreadId");
+        if (!threadId) throw badRequest('"threadId" is required');
+        const threadContext = ctx.orchestrator.getContext(threadId);
+        const tree = ctx.orchestrator.getThreadTree(threadId);
+        return json({ ...threadContext, threadId, tree });
+      }
+      if (id === "tree" || id === "thread_tree") {
+        if (method !== "GET") break;
+        const threadId =
+          url.searchParams.get("threadId") ??
+          url.searchParams.get("sourceThreadId");
+        if (!threadId) throw badRequest('"threadId" is required');
+        const tree = ctx.orchestrator.getThreadTree(threadId);
+        const rollup = ctx.orchestrator.getThreadRollup(threadId);
+        return json({ ...tree, threadId, tree, rollup });
+      }
+      if (
+        id === "rollup" ||
+        id === "thread_rollup" ||
+        id === "get_thread_rollup"
+      ) {
+        if (method !== "GET") break;
+        const threadId =
+          url.searchParams.get("threadId") ??
+          url.searchParams.get("sourceThreadId");
+        if (!threadId) throw badRequest('"threadId" is required');
+        const rollup = ctx.orchestrator.getThreadRollup(threadId);
+        return json({ ...rollup, threadId, rollup });
+      }
+      if (id === "handoff" || id === "switch_agent" || id === "send_to_agent") {
+        if (method !== "POST") break;
+        const body = await readJsonBody(req);
+        const sourceThreadId = requirePickString(
+          body,
+          ["sourceThreadId", "threadId", "fromThreadId"],
+          "threadId",
+        );
+        const agentRaw = requirePickString(
+          body,
+          [
+            "agent",
+            "agentHandle",
+            "toAgent",
+            "handle",
+            "alias",
+            "to",
+            "target",
+            "targetAgent",
+          ],
+          "agent",
+        );
+        const mode =
+          parseHandoffMode(optionalString(body, "mode")) ??
+          (id === "switch_agent"
+            ? "switch"
+            : id === "send_to_agent"
+              ? "send"
+              : undefined);
+        const result = ctx.orchestrator.handoff(sourceThreadId, {
+          agentHandle: agentRaw,
+          mode,
+          message: optionalString(body, "message") ?? optionalString(body, "content"),
+          messageId: optionalString(body, "messageId"),
+          includeContext: optionalBoolean(body, "includeContext"),
+          includeDiff:
+            optionalBoolean(body, "includeDiff") ?? optionalBoolean(body, "attachDiff"),
+          context: pickOptionalObject(body, ["context"]),
+          diff: pickOptionalObject(body, ["diff"]),
+          toThreadId: optionalString(body, "toThreadId"),
+          title: optionalString(body, "title"),
+        });
+        return json(result);
+      }
+      if (id === "handoffs") {
+        if (method === "GET") {
+          return json({
+            handoffs: ctx.repo.listHandoffs({
+              threadId: url.searchParams.get("threadId") ?? undefined,
+              sourceThreadId:
+                url.searchParams.get("sourceThreadId") ?? undefined,
+              targetThreadId:
+                url.searchParams.get("targetThreadId") ?? undefined,
+              mode: parseHandoffMode(
+                url.searchParams.get("mode") ?? undefined,
+              ),
+            }),
+          });
+        }
+        if (method === "POST") {
+          const body = await readJsonBody(req);
+          const sourceThreadId = requirePickString(
+            body,
+            ["sourceThreadId", "threadId", "fromThreadId"],
+            "sourceThreadId",
+          );
+          const agentRaw = requirePickString(
+            body,
+            [
+            "agent",
+            "agentHandle",
+            "toAgent",
+            "handle",
+            "alias",
+            "to",
+            "target",
+            "targetAgent",
+          ],
+            "agent",
+          );
+          const result = ctx.orchestrator.handoff(sourceThreadId, {
+            agentHandle: agentRaw,
+            mode: parseHandoffMode(optionalString(body, "mode")),
+            message:
+              optionalString(body, "message") ?? optionalString(body, "content"),
+            messageId: optionalString(body, "messageId"),
+            includeContext: optionalBoolean(body, "includeContext"),
+            includeDiff:
+              optionalBoolean(body, "includeDiff") ??
+              optionalBoolean(body, "attachDiff"),
+            context: pickOptionalObject(body, ["context"]),
+            diff: pickOptionalObject(body, ["diff"]),
+            toThreadId: optionalString(body, "toThreadId"),
+            title: optionalString(body, "title"),
+          });
+          return json(result);
+        }
+        break;
+      }
+      if (id === "tasks" || id === "scheduler") {
+        if (method === "GET") {
+          const stats = ctx.scheduler.stats();
+          return json({
+            ...stats,
+            stats,
+            tasks: ctx.scheduler.listTasks(),
+          });
+        }
+        if (id === "tasks" && method === "POST") {
+          const body = await readJsonBody(req);
+          const threadId = requirePickString(
+            body,
+            ["threadId", "parentThreadId"],
+            "threadId",
+          );
+          if (!ctx.repo.getThread(threadId)) {
+            throw notFound(`Thread ${threadId} not found`);
+          }
+          const prompt = requirePickString(
+            body,
+            ["prompt", "instruction", "task", "message"],
+            "prompt",
+          );
+          const task = ctx.scheduler.submit({
+            threadId,
+            agentHandle: ctx.repo.getThread(threadId)!.agentHandle,
+            prompt,
+            execute: optionalBoolean(body, "execute") ?? true,
+          });
+          return json(task, 201);
+        }
+        break;
+      }
+      break;
+    }
+
+    case "pipelines": {
+      if (id === undefined) {
+        if (method === "GET") {
+          return json({
+            pipelines: ctx.pipelines.listPipelines({
+              workspaceId: url.searchParams.get("workspaceId") ?? undefined,
+              name: url.searchParams.get("name") ?? undefined,
+            }),
+          });
+        }
+        if (method === "POST") {
+          const body = await readJsonBody(req);
+          const input: PipelineInput = {
+            name: requiredString(body, "name"),
+            description: optionalString(body, "description"),
+            workspaceId: optionalNullableString(body, "workspaceId"),
+            stages: parseStageInputs(body.stages),
+          };
+          return json(ctx.pipelines.createPipeline(input), 201);
+        }
+        break;
+      }
+      if (sub === undefined) {
+        if (method === "GET") {
+          return json(ctx.pipelines.getPipeline(id));
+        }
+        if (method === "PATCH") {
+          const body = await readJsonBody(req);
+          const input: PipelineInput = {
+            name: optionalString(body, "name"),
+            description: optionalString(body, "description"),
+            workspaceId: optionalNullableString(body, "workspaceId"),
+            stages:
+              body.stages === undefined
+                ? undefined
+                : parseStageInputs(body.stages),
+          };
+          return json(ctx.pipelines.updatePipeline(id, input));
+        }
+        if (method === "DELETE") {
+          ctx.pipelines.deletePipeline(id);
+          return new Response(null, { status: 204 });
+        }
+        break;
+      }
+      if ((sub === "run" || sub === "start" || sub === "runs") && method === "POST") {
+        const body = await readJsonBody(req);
+        const input: StartRunInput = {
+          workspaceId: optionalString(body, "workspaceId"),
+          threadId: optionalString(body, "threadId"),
+          rootThreadId: optionalString(body, "rootThreadId"),
+          parentThreadId: optionalString(body, "parentThreadId"),
+          input: pickString(body, ["input", "prompt", "task", "instruction"]),
+          permissionMode: optionalString(body, "permissionMode") as
+            | PermissionMode
+            | undefined,
+          interactionMode: optionalString(body, "interactionMode") as
+            | InteractionMode
+            | undefined,
+          execute:
+            optionalBoolean(body, "execute") ??
+            optionalBoolean(body, "autoRun") ??
+            optionalBoolean(body, "autoExecute"),
+          context: pickOptionalJsonValue(body, ["context"]),
+          artifacts: pickOptionalJsonValue(body, ["artifacts"]),
+        };
+        const run = ctx.pipelines.startRun(id, input);
+        return json({ ...run, run }, 201);
+      }
+      if (sub === "runs" && method === "GET") {
+        const runs = ctx.pipelines.listRuns({ pipelineId: id });
+        return json({ runs, pipelineRuns: runs });
+      }
+      break;
+    }
+
+    case "pipeline-runs":
+    case "runs": {
+      if (id === undefined) {
+        if (method === "GET") {
+          const runs = ctx.pipelines.listRuns({
+            pipelineId: url.searchParams.get("pipelineId") ?? undefined,
+            workspaceId: url.searchParams.get("workspaceId") ?? undefined,
+            status:
+              (url.searchParams.get("status") as PipelineRunStatus | null) ??
+              undefined,
+            rootThreadId: url.searchParams.get("rootThreadId") ?? undefined,
+          });
+          return json({ runs, pipelineRuns: runs });
+        }
+        if (method === "POST") {
+          const body = await readJsonBody(req);
+          let pipelineId = optionalString(body, "pipelineId");
+          if (!pipelineId) {
+            const name = optionalString(body, "pipelineName") ??
+              optionalString(body, "name");
+            if (!name) throw badRequest('"pipelineId" or "pipelineName" is required');
+            const found = ctx.pipelines.findPipelineByName(
+              name,
+              optionalString(body, "workspaceId"),
+            );
+            if (!found) throw notFound(`Pipeline "${name}" not found`);
+            pipelineId = found.id;
+          }
+          const input: StartRunInput = {
+            workspaceId: optionalString(body, "workspaceId"),
+            threadId: optionalString(body, "threadId"),
+            rootThreadId: optionalString(body, "rootThreadId"),
+            parentThreadId: optionalString(body, "parentThreadId"),
+            input: pickString(body, ["input", "prompt", "task", "instruction"]),
+            permissionMode: optionalString(body, "permissionMode") as
+              | PermissionMode
+              | undefined,
+            interactionMode: optionalString(body, "interactionMode") as
+              | InteractionMode
+              | undefined,
+            execute:
+              optionalBoolean(body, "execute") ??
+              optionalBoolean(body, "autoRun") ??
+              optionalBoolean(body, "autoExecute"),
+            context: pickOptionalJsonValue(body, ["context"]),
+            artifacts: pickOptionalJsonValue(body, ["artifacts"]),
+          };
+          const run = ctx.pipelines.startRun(pipelineId, input);
+          return json({ ...run, run }, 201);
+        }
+        break;
+      }
+      if (sub === undefined) {
+        if (method === "GET") {
+          const run = ctx.pipelines.getRun(id);
+          return json({ ...run, run });
+        }
+        break;
+      }
+      if (sub === "advance" || sub === "complete" || sub === "approve") {
+        if (method !== "POST") break;
+        const body = await readJsonBody(req);
+        const rawArtifacts = body.artifacts;
+        const artifacts = Array.isArray(rawArtifacts)
+          ? (rawArtifacts as PipelineArtifactInput[])
+          : undefined;
+        const statusRaw = optionalString(body, "status");
+        if (
+          statusRaw !== undefined &&
+          statusRaw !== "completed" &&
+          statusRaw !== "failed"
+        ) {
+          throw badRequest('"status" must be completed or failed');
+        }
+        const input: AdvanceRunInput = {
+          stageIndex: optionalNumber(body, "stageIndex"),
+          nextStageIndex: optionalNumber(body, "nextStageIndex"),
+          output: optionalString(body, "output") ?? optionalString(body, "result"),
+          result: optionalString(body, "result"),
+          status: statusRaw as "completed" | "failed" | undefined,
+          error: optionalString(body, "error"),
+          artifacts,
+          outputKind: optionalString(body, "outputKind"),
+          approve:
+            optionalBoolean(body, "approve") ?? (sub === "approve" ? true : undefined),
+        };
+        let run;
+        if (sub === "complete" && input.stageIndex !== undefined) {
+          const {
+            nextStageIndex: _ignoredNext,
+            approve: _ignoredApprove,
+            ...completeInput
+          } = input;
+          void _ignoredNext;
+          void _ignoredApprove;
+          run = ctx.pipelines.completeStage(id, input.stageIndex, completeInput);
+        } else {
+          run = ctx.pipelines.advanceRun(id, input);
+        }
+        return json({ ...run, run });
+      }
+      if (sub === "cancel" && method === "POST") {
+        const body = await readJsonBody(req);
+        const run = ctx.pipelines.cancelRun(id, optionalString(body, "reason"));
+        return json({ ...run, run });
+      }
+      if (sub === "artifacts" && method === "POST") {
+        const body = await readJsonBody(req);
+        const existing = ctx.pipelines.getRun(id);
+        const stageIndex =
+          optionalNumber(body, "stageIndex") ?? existing.currentStageIndex;
+        const result = ctx.pipelines.addArtifact(id, stageIndex, {
+          kind: optionalString(body, "kind"),
+          content: optionalString(body, "content") ?? "",
+          data: pickOptionalJsonValue(body, ["data"]),
+        });
+        return json({ ...result.run, run: result.run, artifact: result.artifact });
+      }
+      break;
+    }
+
+    case "handoffs": {
+      if (id === undefined) {
+        if (method === "GET") {
+          return json({
+            handoffs: ctx.repo.listHandoffs({
+              threadId: url.searchParams.get("threadId") ?? undefined,
+              sourceThreadId:
+                url.searchParams.get("sourceThreadId") ?? undefined,
+              targetThreadId:
+                url.searchParams.get("targetThreadId") ?? undefined,
+              mode: parseHandoffMode(
+                url.searchParams.get("mode") ?? undefined,
+              ),
+            }),
+          });
+        }
+        if (method === "POST") {
+          const body = await readJsonBody(req);
+          const sourceThreadId = requirePickString(
+            body,
+            ["sourceThreadId", "threadId", "fromThreadId"],
+            "sourceThreadId",
+          );
+          const agentRaw = requirePickString(
+            body,
+            [
+            "agent",
+            "agentHandle",
+            "toAgent",
+            "handle",
+            "alias",
+            "to",
+            "target",
+            "targetAgent",
+          ],
+            "agent",
+          );
+          const result = ctx.orchestrator.handoff(sourceThreadId, {
+            agentHandle: agentRaw,
+            mode: parseHandoffMode(optionalString(body, "mode")),
+            message:
+              optionalString(body, "message") ?? optionalString(body, "content"),
+            messageId: optionalString(body, "messageId"),
+            includeContext: optionalBoolean(body, "includeContext"),
+            includeDiff:
+              optionalBoolean(body, "includeDiff") ??
+              optionalBoolean(body, "attachDiff"),
+            context: pickOptionalObject(body, ["context"]),
+            diff: pickOptionalObject(body, ["diff"]),
+            toThreadId: optionalString(body, "toThreadId"),
+            title: optionalString(body, "title"),
+          });
+          return json(result);
+        }
+        break;
+      }
+      if (sub === undefined && method === "GET") {
+        const handoff = ctx.repo.getHandoff(id);
+        if (!handoff) throw notFound(`Handoff ${id} not found`);
+        return json(handoff);
+      }
+      break;
+    }
+
+    case "tasks": {
+      if (id === undefined) {
+        if (method === "GET") {
+          const stats = ctx.scheduler.stats();
+          return json({
+            ...stats,
+            stats,
+            tasks: ctx.scheduler.listTasks(),
+          });
+        }
+        if (method === "POST") {
+          const body = await readJsonBody(req);
+          const threadId = requirePickString(
+            body,
+            ["threadId", "parentThreadId"],
+            "threadId",
+          );
+          const thread = ctx.repo.getThread(threadId);
+          if (!thread) throw notFound(`Thread ${threadId} not found`);
+          const prompt = requirePickString(
+            body,
+            ["prompt", "instruction", "task", "message"],
+            "prompt",
+          );
+          const task = ctx.scheduler.submit({
+            threadId,
+            agentHandle: thread.agentHandle,
+            prompt,
+            execute: optionalBoolean(body, "execute") ?? true,
+          });
+          return json(task, 201);
+        }
+        break;
+      }
+      if (sub === undefined && method === "GET") {
+        const thread = ctx.repo.getThread(id);
+        if (!thread) throw notFound(`Thread ${id} not found`);
+        const task = ctx.scheduler.getTask(id);
+        if (!task) throw notFound(`Task for thread ${id} not found`);
+        return json(task);
+      }
+      break;
+    }
+
     default:
       break;
   }
@@ -724,7 +1775,6 @@ export function createDaemon(config: DaemonConfig): Daemon {
   const registry = new AgentRegistry(repo, {
     configPath: config.agentsConfigPath,
   });
-  const runner = new AgentRunner(repo, bus);
   const worktrees = new WorktreeManager(repo, bus, {
     relayHome: config.relayHome,
   });
@@ -732,6 +1782,27 @@ export function createDaemon(config: DaemonConfig): Daemon {
     relayHome: config.relayHome,
   });
   const gatekeeper = new Gatekeeper(repo, bus);
+  const orchestrator = new OrchestratorService(repo, bus, worktrees);
+  let mcpBaseUrl: string | null = null;
+  const runner = new AgentRunner(repo, bus, {
+    orchestrator,
+    mcpEndpoint: () => (mcpBaseUrl ? `${mcpBaseUrl}/mcp` : null),
+  });
+  const scheduler = new TaskScheduler(repo, bus, runner, orchestrator);
+  const pipelines = new PipelineService(
+    repo,
+    bus,
+    orchestrator,
+    worktrees,
+    scheduler,
+  );
+  const mcp = new OrchestratorMcpServer({
+    repo,
+    orchestrator,
+    scheduler,
+    pipelines,
+    worktrees,
+  });
   const ctx: DaemonContext = {
     config,
     repo,
@@ -741,6 +1812,10 @@ export function createDaemon(config: DaemonConfig): Daemon {
     worktrees,
     checkpoints,
     gatekeeper,
+    orchestrator,
+    scheduler,
+    pipelines,
+    mcp,
     startedAt: Date.now(),
   };
 
@@ -753,7 +1828,8 @@ export function createDaemon(config: DaemonConfig): Daemon {
       const corsHeaders: Record<string, string> = {
         "access-control-allow-origin": origin ?? "*",
         "access-control-allow-methods": "GET,POST,PATCH,DELETE,OPTIONS",
-        "access-control-allow-headers": "content-type",
+        "access-control-allow-headers":
+          "content-type,authorization,x-relay-thread-id,x-relay-agent-handle,mcp-session-id",
         vary: "Origin",
       };
 
@@ -763,6 +1839,23 @@ export function createDaemon(config: DaemonConfig): Daemon {
           return undefined;
         }
         return json({ error: "WebSocket upgrade failed" }, 400, corsHeaders);
+      }
+
+      if (
+        url.pathname === "/mcp" ||
+        url.pathname === "/api/mcp" ||
+        url.pathname === "/api/orchestrator/mcp"
+      ) {
+        let mcpResponse: Response;
+        try {
+          mcpResponse = await mcp.handle(req, url);
+        } catch (error) {
+          mcpResponse = apiErrorResponse(error);
+        }
+        for (const [key, value] of Object.entries(corsHeaders)) {
+          mcpResponse.headers.set(key, value);
+        }
+        return mcpResponse;
       }
 
       let response: Response;
@@ -845,6 +1938,12 @@ export function createDaemon(config: DaemonConfig): Daemon {
     },
   });
 
+  const advertisedHost =
+    config.host === "0.0.0.0" || config.host === "::"
+      ? "127.0.0.1"
+      : config.host;
+  mcpBaseUrl = `http://${advertisedHost}:${server.port}`;
+
   return {
     config,
     server,
@@ -855,6 +1954,14 @@ export function createDaemon(config: DaemonConfig): Daemon {
     worktrees,
     checkpoints,
     gatekeeper,
+    orchestrator,
+    orchestratorService: orchestrator,
+    scheduler,
+    taskScheduler: scheduler,
+    pipelines,
+    pipelineService: pipelines,
+    mcp,
+    mcpServer: mcp,
     get url() {
       return `http://${config.host}:${server.port}`;
     },

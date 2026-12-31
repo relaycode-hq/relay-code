@@ -3,7 +3,11 @@ import {
   parseAgentProfile,
   parseApprovalRequest,
   parseCheckpoint,
+  parseHandoff,
   parseMessage,
+  parseOrchestratorMessage,
+  parsePipeline,
+  parsePipelineRun,
   parseThread,
   parseThreadWorktree,
   parseToolCall,
@@ -17,12 +21,25 @@ import {
   type Checkpoint,
   type CheckpointId,
   type CheckpointKind,
+  type Handoff,
+  type HandoffId,
+  type HandoffMode,
   type InteractionMode,
+  type JsonObject,
   type JsonValue,
   type Message,
   type MessageId,
   type MessageRole,
+  type OrchestratorMessage,
+  type OrchestratorMessageId,
+  type OrchestratorMessageKind,
   type PermissionMode,
+  type Pipeline,
+  type PipelineId,
+  type PipelineRun,
+  type PipelineRunId,
+  type PipelineRunStatus,
+  type PipelineStage,
   type Thread,
   type ThreadId,
   type ThreadStatus,
@@ -131,6 +148,53 @@ interface ThreadWorktreeRow {
   base_commit: string | null;
   mode: string;
   created_at: string;
+}
+
+interface OrchestratorMessageRow {
+  id: string;
+  from_thread_id: string | null;
+  to_thread_id: string | null;
+  from_agent: string | null;
+  to_agent: string | null;
+  kind: string;
+  content: string;
+  payload_json: string;
+  created_at: string;
+}
+
+interface HandoffRow {
+  id: string;
+  source_thread_id: string;
+  target_thread_id: string;
+  from_agent: string | null;
+  to_agent: string;
+  mode: string;
+  message: string;
+  context_json: string;
+  diff_json: string | null;
+  created_at: string;
+}
+
+interface PipelineRow {
+  id: string;
+  workspace_id: string | null;
+  name: string;
+  description: string;
+  stages_json: string;
+  created_at: string;
+  updated_at: string;
+}
+
+interface PipelineRunRow {
+  id: string;
+  pipeline_id: string;
+  workspace_id: string;
+  status: string;
+  current_stage_index: number;
+  state_json: string;
+  created_at: string;
+  updated_at: string;
+  completed_at: string | null;
 }
 
 export interface CreateWorkspaceInput {
@@ -250,6 +314,101 @@ export interface UpdateAgentInput {
   lastSeenAt?: string;
 }
 
+export interface CreateOrchestratorMessageInput {
+  id?: OrchestratorMessageId;
+  fromThreadId?: ThreadId | null;
+  toThreadId?: ThreadId | null;
+  fromAgent?: AgentHandle | null;
+  toAgent?: AgentHandle | null;
+  kind?: OrchestratorMessageKind;
+  content: string;
+  payload?: JsonObject;
+}
+
+export interface OrchestratorMessageFilter {
+  threadId?: ThreadId;
+  fromThreadId?: ThreadId;
+  toThreadId?: ThreadId;
+  kind?: OrchestratorMessageKind;
+}
+
+export interface CreateHandoffInput {
+  id?: HandoffId;
+  sourceThreadId: ThreadId;
+  targetThreadId: ThreadId;
+  fromAgent?: AgentHandle | null;
+  toAgent: AgentHandle;
+  mode: HandoffMode;
+  message: string;
+  context?: JsonObject;
+  diff?: JsonObject | null;
+}
+
+export interface HandoffFilter {
+  threadId?: ThreadId;
+  sourceThreadId?: ThreadId;
+  targetThreadId?: ThreadId;
+  mode?: HandoffMode;
+}
+
+export interface CreatePipelineInput {
+  id?: PipelineId;
+  workspaceId?: WorkspaceId | null;
+  name: string;
+  description?: string;
+  stages: PipelineStage[];
+}
+
+export interface UpdatePipelineInput {
+  workspaceId?: WorkspaceId | null;
+  name?: string;
+  description?: string;
+  stages?: PipelineStage[];
+}
+
+export interface PipelineFilter {
+  workspaceId?: WorkspaceId;
+  name?: string;
+}
+
+export interface CreatePipelineRunInput {
+  id?: PipelineRunId;
+  pipelineId: PipelineId;
+  pipelineName: string;
+  definition: Pipeline;
+  workspaceId: WorkspaceId;
+  parentThreadId?: ThreadId | null;
+  rootThreadId?: ThreadId | null;
+  status?: PipelineRunStatus;
+  currentStageIndex?: number;
+  input: string;
+  stages: PipelineRun["stages"];
+  artifacts?: PipelineRun["artifacts"];
+  autoRun?: boolean;
+  permissionMode: PermissionMode;
+  interactionMode: InteractionMode;
+  error?: string | null;
+}
+
+export interface UpdatePipelineRunInput {
+  definition?: Pipeline;
+  status?: PipelineRunStatus;
+  currentStageIndex?: number;
+  rootThreadId?: ThreadId | null;
+  stages?: PipelineRun["stages"];
+  artifacts?: PipelineRun["artifacts"];
+  autoRun?: boolean;
+  error?: string | null;
+  completedAt?: string | null;
+}
+
+export interface PipelineRunFilter {
+  pipelineId?: PipelineId;
+  workspaceId?: WorkspaceId;
+  status?: PipelineRunStatus;
+  rootThreadId?: ThreadId;
+}
+
 function toWorkspace(row: WorkspaceRow): Workspace {
   return parseWorkspace({
     id: row.id,
@@ -360,6 +519,73 @@ function toThreadWorktree(row: ThreadWorktreeRow): ThreadWorktree {
     baseCommit: row.base_commit,
     mode: row.mode,
     createdAt: row.created_at,
+  });
+}
+
+function toOrchestratorMessage(row: OrchestratorMessageRow): OrchestratorMessage {
+  return parseOrchestratorMessage({
+    id: row.id,
+    fromThreadId: row.from_thread_id,
+    toThreadId: row.to_thread_id,
+    fromAgent: row.from_agent,
+    toAgent: row.to_agent,
+    kind: row.kind,
+    content: row.content,
+    payload: JSON.parse(row.payload_json) as JsonObject,
+    createdAt: row.created_at,
+  });
+}
+
+function toHandoff(row: HandoffRow): Handoff {
+  return parseHandoff({
+    id: row.id,
+    sourceThreadId: row.source_thread_id,
+    targetThreadId: row.target_thread_id,
+    fromAgent: row.from_agent,
+    toAgent: row.to_agent,
+    mode: row.mode,
+    message: row.message,
+    context: JSON.parse(row.context_json) as JsonObject,
+    diff: row.diff_json === null ? null : (JSON.parse(row.diff_json) as JsonObject),
+    createdAt: row.created_at,
+  });
+}
+
+function toPipeline(row: PipelineRow): Pipeline {
+  const stages = JSON.parse(row.stages_json) as PipelineStage[];
+  return parsePipeline({
+    id: row.id,
+    workspaceId: row.workspace_id,
+    name: row.name,
+    description: row.description,
+    stages,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  });
+}
+
+function toPipelineRun(row: PipelineRunRow): PipelineRun {
+  const state = JSON.parse(row.state_json) as Record<string, unknown>;
+  return parsePipelineRun({
+    id: row.id,
+    pipelineId: row.pipeline_id,
+    pipelineName: state.pipelineName,
+    definition: state.definition,
+    workspaceId: row.workspace_id,
+    parentThreadId: state.parentThreadId ?? null,
+    rootThreadId: state.rootThreadId ?? null,
+    status: row.status,
+    currentStageIndex: row.current_stage_index,
+    input: state.input,
+    stages: state.stages,
+    artifacts: state.artifacts ?? [],
+    autoRun: state.autoRun ?? false,
+    permissionMode: state.permissionMode,
+    interactionMode: state.interactionMode,
+    error: state.error ?? null,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    completedAt: row.completed_at,
   });
 }
 
@@ -1016,6 +1242,413 @@ export class Repository {
 
   deleteAgent(handle: AgentHandle): boolean {
     const result = this.db.query("DELETE FROM agents WHERE handle = ?").run(handle);
+    return result.changes > 0;
+  }
+
+  createOrchestratorMessage(
+    input: CreateOrchestratorMessageInput,
+  ): OrchestratorMessage {
+    const message = parseOrchestratorMessage({
+      id: input.id ?? newId("omsg"),
+      fromThreadId: input.fromThreadId ?? null,
+      toThreadId: input.toThreadId ?? null,
+      fromAgent: input.fromAgent ?? null,
+      toAgent: input.toAgent ?? null,
+      kind: input.kind ?? "message",
+      content: input.content,
+      payload: input.payload ?? {},
+      createdAt: nowIso(),
+    });
+    this.db
+      .query(
+        `INSERT INTO orchestrator_messages (
+           id, from_thread_id, to_thread_id, from_agent, to_agent, kind,
+           content, payload_json, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        message.id,
+        message.fromThreadId,
+        message.toThreadId,
+        message.fromAgent,
+        message.toAgent,
+        message.kind,
+        message.content,
+        JSON.stringify(message.payload),
+        message.createdAt,
+      );
+    return message;
+  }
+
+  getOrchestratorMessage(id: OrchestratorMessageId): OrchestratorMessage | null {
+    const row = this.db
+      .query("SELECT * FROM orchestrator_messages WHERE id = ?")
+      .get(id) as OrchestratorMessageRow | null;
+    return row ? toOrchestratorMessage(row) : null;
+  }
+
+  listOrchestratorMessages(
+    filter: OrchestratorMessageFilter = {},
+  ): OrchestratorMessage[] {
+    const clauses: string[] = [];
+    const params: string[] = [];
+    if (filter.threadId !== undefined) {
+      clauses.push("(from_thread_id = ? OR to_thread_id = ?)");
+      params.push(filter.threadId, filter.threadId);
+    }
+    if (filter.fromThreadId !== undefined) {
+      clauses.push("from_thread_id = ?");
+      params.push(filter.fromThreadId);
+    }
+    if (filter.toThreadId !== undefined) {
+      clauses.push("to_thread_id = ?");
+      params.push(filter.toThreadId);
+    }
+    if (filter.kind !== undefined) {
+      clauses.push("kind = ?");
+      params.push(filter.kind);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = this.db
+      .query(
+        `SELECT * FROM orchestrator_messages ${where} ORDER BY created_at ASC, rowid ASC`,
+      )
+      .all(...params) as OrchestratorMessageRow[];
+    return rows.map(toOrchestratorMessage);
+  }
+
+  createHandoff(input: CreateHandoffInput): Handoff {
+    const handoff = parseHandoff({
+      id: input.id ?? newId("hand"),
+      sourceThreadId: input.sourceThreadId,
+      targetThreadId: input.targetThreadId,
+      fromAgent: input.fromAgent ?? null,
+      toAgent: input.toAgent,
+      mode: input.mode,
+      message: input.message,
+      context: input.context ?? {},
+      diff: input.diff ?? null,
+      createdAt: nowIso(),
+    });
+    this.db
+      .query(
+        `INSERT INTO handoffs (
+           id, source_thread_id, target_thread_id, from_agent, to_agent, mode,
+           message, context_json, diff_json, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        handoff.id,
+        handoff.sourceThreadId,
+        handoff.targetThreadId,
+        handoff.fromAgent,
+        handoff.toAgent,
+        handoff.mode,
+        handoff.message,
+        JSON.stringify(handoff.context),
+        handoff.diff === null ? null : JSON.stringify(handoff.diff),
+        handoff.createdAt,
+      );
+    return handoff;
+  }
+
+  getHandoff(id: HandoffId): Handoff | null {
+    const row = this.db
+      .query("SELECT * FROM handoffs WHERE id = ?")
+      .get(id) as HandoffRow | null;
+    return row ? toHandoff(row) : null;
+  }
+
+  listHandoffs(filter: HandoffFilter = {}): Handoff[] {
+    const clauses: string[] = [];
+    const params: string[] = [];
+    if (filter.threadId !== undefined) {
+      clauses.push("(source_thread_id = ? OR target_thread_id = ?)");
+      params.push(filter.threadId, filter.threadId);
+    }
+    if (filter.sourceThreadId !== undefined) {
+      clauses.push("source_thread_id = ?");
+      params.push(filter.sourceThreadId);
+    }
+    if (filter.targetThreadId !== undefined) {
+      clauses.push("target_thread_id = ?");
+      params.push(filter.targetThreadId);
+    }
+    if (filter.mode !== undefined) {
+      clauses.push("mode = ?");
+      params.push(filter.mode);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = this.db
+      .query(`SELECT * FROM handoffs ${where} ORDER BY created_at ASC, rowid ASC`)
+      .all(...params) as HandoffRow[];
+    return rows.map(toHandoff);
+  }
+
+  createPipeline(input: CreatePipelineInput): Pipeline {
+    const now = nowIso();
+    const pipeline = parsePipeline({
+      id: input.id ?? newId("pipe"),
+      workspaceId: input.workspaceId ?? null,
+      name: input.name,
+      description: input.description ?? "",
+      stages: input.stages,
+      createdAt: now,
+      updatedAt: now,
+    });
+    this.db
+      .query(
+        `INSERT INTO pipelines (
+           id, workspace_id, name, description, stages_json, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        pipeline.id,
+        pipeline.workspaceId,
+        pipeline.name,
+        pipeline.description,
+        JSON.stringify(pipeline.stages),
+        pipeline.createdAt,
+        pipeline.updatedAt,
+      );
+    return pipeline;
+  }
+
+  getPipeline(id: PipelineId): Pipeline | null {
+    const row = this.db
+      .query("SELECT * FROM pipelines WHERE id = ?")
+      .get(id) as PipelineRow | null;
+    return row ? toPipeline(row) : null;
+  }
+
+  getPipelineByName(name: string, workspaceId?: WorkspaceId): Pipeline | null {
+    const row = workspaceId
+      ? (this.db
+          .query(
+            `SELECT * FROM pipelines
+             WHERE name = ? AND (workspace_id = ? OR workspace_id IS NULL)
+             ORDER BY CASE WHEN workspace_id = ? THEN 0 ELSE 1 END,
+               created_at ASC
+             LIMIT 1`,
+          )
+          .get(name, workspaceId, workspaceId) as PipelineRow | null)
+      : (this.db
+          .query(
+            "SELECT * FROM pipelines WHERE name = ? ORDER BY created_at ASC LIMIT 1",
+          )
+          .get(name) as PipelineRow | null);
+    return row ? toPipeline(row) : null;
+  }
+
+  listPipelines(filter: PipelineFilter = {}): Pipeline[] {
+    const clauses: string[] = [];
+    const params: string[] = [];
+    if (filter.workspaceId !== undefined) {
+      clauses.push("workspace_id = ?");
+      params.push(filter.workspaceId);
+    }
+    if (filter.name !== undefined) {
+      clauses.push("name = ?");
+      params.push(filter.name);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = this.db
+      .query(`SELECT * FROM pipelines ${where} ORDER BY created_at ASC, rowid ASC`)
+      .all(...params) as PipelineRow[];
+    return rows.map(toPipeline);
+  }
+
+  updatePipeline(id: PipelineId, input: UpdatePipelineInput): Pipeline | null {
+    const existing = this.getPipeline(id);
+    if (!existing) return null;
+    const updated = parsePipeline({
+      ...existing,
+      workspaceId:
+        input.workspaceId !== undefined ? input.workspaceId : existing.workspaceId,
+      name: input.name ?? existing.name,
+      description: input.description ?? existing.description,
+      stages: input.stages ?? existing.stages,
+      updatedAt: nowIso(),
+    });
+    this.db
+      .query(
+        `UPDATE pipelines SET workspace_id = ?, name = ?, description = ?,
+           stages_json = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        updated.workspaceId,
+        updated.name,
+        updated.description,
+        JSON.stringify(updated.stages),
+        updated.updatedAt,
+        id,
+      );
+    return updated;
+  }
+
+  deletePipeline(id: PipelineId): boolean {
+    const result = this.db.query("DELETE FROM pipelines WHERE id = ?").run(id);
+    return result.changes > 0;
+  }
+
+  private pipelineRunState(run: {
+    pipelineName: string;
+    definition: Pipeline;
+    parentThreadId: ThreadId | null;
+    rootThreadId: ThreadId | null;
+    input: string;
+    stages: PipelineRun["stages"];
+    artifacts: PipelineRun["artifacts"];
+    autoRun: boolean;
+    permissionMode: PermissionMode;
+    interactionMode: InteractionMode;
+    error: string | null;
+  }): string {
+    return JSON.stringify({
+      pipelineName: run.pipelineName,
+      definition: run.definition,
+      parentThreadId: run.parentThreadId,
+      rootThreadId: run.rootThreadId,
+      input: run.input,
+      stages: run.stages,
+      artifacts: run.artifacts,
+      autoRun: run.autoRun,
+      permissionMode: run.permissionMode,
+      interactionMode: run.interactionMode,
+      error: run.error,
+    });
+  }
+
+  createPipelineRun(input: CreatePipelineRunInput): PipelineRun {
+    const now = nowIso();
+    const run = parsePipelineRun({
+      id: input.id ?? newId("prun"),
+      pipelineId: input.pipelineId,
+      pipelineName: input.pipelineName,
+      definition: input.definition,
+      workspaceId: input.workspaceId,
+      parentThreadId: input.parentThreadId ?? null,
+      rootThreadId: input.rootThreadId ?? null,
+      status: input.status ?? "pending",
+      currentStageIndex: input.currentStageIndex ?? 0,
+      input: input.input,
+      stages: input.stages,
+      artifacts: input.artifacts ?? [],
+      autoRun: input.autoRun ?? false,
+      permissionMode: input.permissionMode,
+      interactionMode: input.interactionMode,
+      error: input.error ?? null,
+      createdAt: now,
+      updatedAt: now,
+      completedAt: null,
+    });
+    this.db
+      .query(
+        `INSERT INTO pipeline_runs (
+           id, pipeline_id, workspace_id, status, current_stage_index,
+           state_json, created_at, updated_at, completed_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        run.id,
+        run.pipelineId,
+        run.workspaceId,
+        run.status,
+        run.currentStageIndex,
+        this.pipelineRunState(run),
+        run.createdAt,
+        run.updatedAt,
+        run.completedAt,
+      );
+    return run;
+  }
+
+  getPipelineRun(id: PipelineRunId): PipelineRun | null {
+    const row = this.db
+      .query("SELECT * FROM pipeline_runs WHERE id = ?")
+      .get(id) as PipelineRunRow | null;
+    return row ? toPipelineRun(row) : null;
+  }
+
+  listPipelineRuns(filter: PipelineRunFilter = {}): PipelineRun[] {
+    const clauses: string[] = [];
+    const params: string[] = [];
+    if (filter.pipelineId !== undefined) {
+      clauses.push("pipeline_id = ?");
+      params.push(filter.pipelineId);
+    }
+    if (filter.workspaceId !== undefined) {
+      clauses.push("workspace_id = ?");
+      params.push(filter.workspaceId);
+    }
+    if (filter.status !== undefined) {
+      clauses.push("status = ?");
+      params.push(filter.status);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = this.db
+      .query(
+        `SELECT * FROM pipeline_runs ${where} ORDER BY created_at ASC, rowid ASC`,
+      )
+      .all(...params) as PipelineRunRow[];
+    const runs = rows.map(toPipelineRun);
+    if (filter.rootThreadId !== undefined) {
+      return runs.filter(
+        (run) =>
+          run.rootThreadId === filter.rootThreadId ||
+          run.parentThreadId === filter.rootThreadId ||
+          run.stages.some((stage) => stage.threadId === filter.rootThreadId),
+      );
+    }
+    return runs;
+  }
+
+  updatePipelineRun(
+    id: PipelineRunId,
+    input: UpdatePipelineRunInput,
+  ): PipelineRun | null {
+    const existing = this.getPipelineRun(id);
+    if (!existing) return null;
+    const updated = parsePipelineRun({
+      ...existing,
+      definition: input.definition ?? existing.definition,
+      status: input.status ?? existing.status,
+      currentStageIndex:
+        input.currentStageIndex ?? existing.currentStageIndex,
+      rootThreadId:
+        input.rootThreadId !== undefined
+          ? input.rootThreadId
+          : existing.rootThreadId,
+      stages: input.stages ?? existing.stages,
+      artifacts: input.artifacts ?? existing.artifacts,
+      autoRun: input.autoRun ?? existing.autoRun,
+      error: input.error !== undefined ? input.error : existing.error,
+      updatedAt: nowIso(),
+      completedAt:
+        input.completedAt !== undefined ? input.completedAt : existing.completedAt,
+    });
+    this.db
+      .query(
+        `UPDATE pipeline_runs SET status = ?, current_stage_index = ?,
+           state_json = ?, updated_at = ?, completed_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        updated.status,
+        updated.currentStageIndex,
+        this.pipelineRunState(updated),
+        updated.updatedAt,
+        updated.completedAt,
+        id,
+      );
+    return updated;
+  }
+
+  deletePipelineRun(id: PipelineRunId): boolean {
+    const result = this.db
+      .query("DELETE FROM pipeline_runs WHERE id = ?")
+      .run(id);
     return result.changes > 0;
   }
 

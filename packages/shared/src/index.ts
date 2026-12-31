@@ -12,4 +12,6 @@ export * from "./checkpoint";
 export * from "./worktree";
 export * from "./session";
 export * from "./events";
+export * from "./orchestration";
+export * from "./pipeline";
 export * from "./validation";
